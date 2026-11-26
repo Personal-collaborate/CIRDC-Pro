@@ -89,10 +89,11 @@ def test_author_endpoints_are_authenticated_and_id_search_is_not_a_paper_lookup(
         assert client.get('/api/authors/orcid/11').status_code==422
 
 
-def test_author_backfill_resumes_and_consolidates_without_duplicate_signatures(people):
+def test_author_backfill_resumes_and_consolidates_without_duplicate_signatures(people,monkeypatch):
     import json
     from cirdc.web.authors import backfill_step, consolidate_step
     from cirdc.web.index import metadata
+    from cirdc.web import authors
     class Transaction:
         def rollback(self): pass
         def commit(self): pass
@@ -102,6 +103,7 @@ def test_author_backfill_resumes_and_consolidates_without_duplicate_signatures(p
             last,limit=args
             return [dict(number=str(i),author_data=json.dumps([{'id':'11','preferredName':'Alex Kim'}]))
                     for i in range(1,6) if str(i)>last][:limit]
+    monkeypatch.setattr(authors,'mysql_transaction',lambda config,phase,action,**kwargs:action(Source()))
     with closing(connect('search.sqlite')) as db:
         save_meta(db,authors_phase='building')
         db.commit()

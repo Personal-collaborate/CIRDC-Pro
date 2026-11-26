@@ -8,6 +8,10 @@ from cirdc.web import capture, index
 from cirdc.web.settings import connect
 
 
+READ_TRANSACTION = ('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',
+                    'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
+
+
 class RestrictedStore:
     instances = []
     installed = True
@@ -22,6 +26,8 @@ class RestrictedStore:
 
     def execute(self, sql, params=()):
         self.statements.append(sql)
+        if sql in READ_TRANSACTION:
+            return []
         if not sql.startswith('SELECT'):
             assert self.allow_setup, 'Runtime account attempted a database write outside its queue'
             return []
@@ -60,9 +66,10 @@ def restricted_index(tmp_path, monkeypatch):
 def test_index_runtime_works_without_schema_or_metadata_write_privileges(restricted_index):
     result = index.run_index(restricted_index, once=True)
     assert result['phase'] == 'ready'
-    store = RestrictedStore.instances[-1]
-    assert store.migrations == 0 and store.closed
-    assert all(sql.startswith('SELECT') for sql in store.statements)
+    assert RestrictedStore.instances
+    for store in RestrictedStore.instances:
+        assert store.migrations == 0 and store.closed
+        assert all(sql.startswith('SELECT') or sql in READ_TRANSACTION for sql in store.statements)
 
 
 def test_missing_capture_setup_preserves_existing_search_data(restricted_index, monkeypatch):

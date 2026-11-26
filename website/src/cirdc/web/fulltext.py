@@ -12,7 +12,8 @@ from datetime import datetime, timezone
 
 from lxml import html as markup
 
-from .settings import connect, state_dir
+from .settings import (WRITER_BUSY_TIMEOUT, cleanup, connect, database_error, managed,
+                       retry_database, sqlite_transaction, state_dir, transient_database_error)
 from .query import describe, excerpt, fts_expression, locate, parse, phrase_expression, spans, tokens
 
 BLOCKS = frozenset('p li blockquote figcaption caption dt dd pre tr h1 h2 h3 h4 h5 h6'.split())
@@ -185,97 +186,118 @@ def remove_document(db, number):
 
 def index_pending(db, provider, limit=100):
     """Retry durable missing/stale versions, even when the catalog has no changes."""
-    rows = db.execute('SELECT c.number,c.version,COALESCE(r.attempts,0) AS attempts,'
+    rows = retry_database('fulltext.pending.read', lambda: db.execute(
+                      'SELECT c.number,c.version,COALESCE(r.attempts,0) AS attempts,'
                       "COALESCE(r.failures,'[]') AS failures FROM catalog c "
                       'LEFT JOIN documents d ON d.number=c.number '
                       'LEFT JOIN index_retries r ON r.number=c.number AND r.version=c.version '
                       'WHERE ' + PENDING + " AND c.version IS NOT NULL AND c.version<>'' "
                       'AND COALESCE(r.attempts,0)<? AND COALESCE(r.next_retry_at,0)<=? '
                       'ORDER BY COALESCE(r.next_retry_at,0),c.number LIMIT ?',
-                      (MAX_ATTEMPTS, time.time(), limit)).fetchall()
+                      (MAX_ATTEMPTS, time.time(), limit)).fetchall())
     for row in rows:
-        number, version = row['number'], row['version']
-        # A failed replacement must not commit the DELETE or any partial FTS inserts.
-        db.execute('SAVEPOINT index_document')
-        try:
-            document = provider.agent_document(number, version)
-            if str(document.get('version')) != version:
-                raise ValueError('version_mismatch')
-            html = document.get('html')
-            if not isinstance(html, str) or not html.strip():
-                raise ValueError('missing_document_html')
-            store_document(db, number, version, document.get('source'), passages(html))
-        except Exception as failure:
-            db.execute('ROLLBACK TO index_document')
-            error = getattr(failure, 'code', None) or type(failure).__name__
-            attempts = row['attempts'] + 1
-            failures = json.loads(row['failures']) + [{'at': now(), 'error': error}]
-            due = time.time() + min(1800, RETRY_DELAY * 2 ** (attempts - 1)) if attempts < MAX_ATTEMPTS else None
+        _index_document(db, provider, row)
+    return len(rows)
+
+
+def _index_document(db, provider, row):
+    number, version = row['number'], row['version']
+    try:
+        document = retry_database('fulltext.document.read', lambda: provider.agent_document(number, version))
+        if str(document.get('version')) != version:
+            raise ValueError('version_mismatch')
+        html = document.get('html')
+        if not isinstance(html, str) or not html.strip():
+            raise ValueError('missing_document_html')
+        extracted = passages(html)
+        def write():
+            # Own the whole transaction, including DELETE, FTS and resolution.
+            store_document(db, number, version, document.get('source'), extracted)
+            db.execute('UPDATE catalog SET error=NULL WHERE number=?', (number,))
+            db.execute('UPDATE index_retries SET next_retry_at=NULL,resolved_at=? WHERE number=? AND version=?',
+                       (now(), number, version))
+        sqlite_transaction(db, 'fulltext.document.write', write)
+    except Exception as failure:
+        # Database failures describe infrastructure, never article quality.
+        # Exhausted infrastructure retries propagate to the supervisor/CLI.
+        if database_error(failure) or getattr(failure, 'indexer_rollback_failed', False):
+            raise
+        error = getattr(failure, 'code', None) or type(failure).__name__
+        attempts = row['attempts'] + 1
+        failures = json.loads(row['failures']) + [{'at': now(), 'error': error}]
+        due = time.time() + min(1800, RETRY_DELAY * 2 ** (attempts - 1)) if attempts < MAX_ATTEMPTS else None
+        def record_failure():
             db.execute('INSERT INTO index_retries(number,version,attempts,next_retry_at,error,failures) '
                        'VALUES(?,?,?,?,?,?) ON CONFLICT(number,version) DO UPDATE SET '
                        'attempts=excluded.attempts,next_retry_at=excluded.next_retry_at,error=excluded.error,'
                        'failures=excluded.failures,resolved_at=NULL',
                        (number, version, attempts, due, error, json.dumps(failures)))
             db.execute('UPDATE catalog SET error=? WHERE number=?', (error, number))
-        else:
-            db.execute('UPDATE catalog SET error=NULL WHERE number=?', (number,))
-            db.execute('UPDATE index_retries SET next_retry_at=NULL,resolved_at=? WHERE number=? AND version=?',
-                       (now(), number, version))
-        finally:
-            db.execute('RELEASE index_document')
-        db.commit()
-    return len(rows)
+        sqlite_transaction(db, 'fulltext.document.failure', record_failure)
 
 
 def run_fulltext_index(config, max_rows=None, once=False, providers=None, retry_failed=False):
     """Follow the provider's catalog of cached documents; never asks for new acquisition."""
     if providers is None:
         from .resources import ResourceProviders
-        providers = ResourceProviders(config, 'reader')
+        providers = retry_database('fulltext.providers', lambda: ResourceProviders(config, 'reader'))
     provider = catalog_provider(providers)
-    lock = (state_dir() / 'fulltext.lock').open('a')
+    with managed((state_dir() / 'fulltext.lock').open('a')) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('Another full-text indexer is running') from None
+        with managed(retry_database('fulltext.open', lambda: connect(
+                'fulltext.sqlite', busy_timeout=WRITER_BUSY_TIMEOUT))) as db:
+            return _run_fulltext_index(db, provider, max_rows, once, retry_failed)
+
+
+def catalog_step(db, provider, cursor):
+    # Fetch and apply one page. The in-memory cursor changes only after COMMIT.
+    page = retry_database('fulltext.catalog.read', lambda: provider.agent_document_catalog(cursor, 100))
+    items = page.get('items') if isinstance(page, dict) else None
+    if not isinstance(items, list):
+        raise RuntimeError('Invalid document catalog page')
+    next_cursor = page.get('cursor', cursor)
+    more = bool(page.get('more'))
+    total = page.get('total')
+
+    def write():
+        for item in items:
+            number, version = str(item.get('number') or ''), str(item.get('version') or '')
+            state = str(item.get('state') or '')
+            if not re.fullmatch(r'[0-9]{1,64}', number):
+                continue
+            error = 'missing_version' if state in INDEXABLE and not version else None
+            if state not in INDEXABLE:
+                remove_document(db, number)
+            db.execute('INSERT INTO catalog(number,version,state,source,seen_at,error) VALUES(?,?,?,?,?,?) '
+                       'ON CONFLICT(number) DO UPDATE SET version=excluded.version,state=excluded.state,'
+                       'source=excluded.source,seen_at=excluded.seen_at,error=CASE '
+                       "WHEN catalog.version IS excluded.version AND excluded.state IN ('ready','partial') "
+                       'THEN catalog.error ELSE excluded.error END',
+                       (number, version or None, state or 'unknown', item.get('source'), now(), error))
+        save_meta(db, catalog_cursor=next_cursor, checked_at=now(), error=None,
+                  **({'catalog_total': total} if isinstance(total, int) and total >= 0 else {}),
+                  **({} if more else {'phase': 'ready', 'synced_at': now()}))
+    sqlite_transaction(db, 'fulltext.catalog.write', write)
+    return next_cursor, more
+
+
+def _run_fulltext_index(db, provider, max_rows, once, retry_failed):
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise RuntimeError('Another full-text indexer is running') from None
-    db = connect('fulltext.sqlite')
-    try:
-        initialize(db)
+        retry_database('fulltext.initialize', lambda: initialize(db), rollback=db.rollback)
         if retry_failed:
             # Explicit operator retry grants a new bounded budget but retains failure history.
-            db.execute('UPDATE index_retries SET attempts=0,next_retry_at=0 WHERE resolved_at IS NULL')
-            db.commit()
-        meta = metadata(db)
+            sqlite_transaction(db, 'fulltext.retry.reset', lambda: db.execute(
+                'UPDATE index_retries SET attempts=0,next_retry_at=0 WHERE resolved_at IS NULL'))
+        meta = retry_database('fulltext.metadata.read', lambda: metadata(db))
         cursor, processed = meta.get('catalog_cursor'), 0
         if meta.get('phase') != 'ready':
-            save_meta(db, phase='building', started_at=meta.get('started_at') or now())
-            db.commit()
+            sqlite_transaction(db, 'fulltext.metadata', lambda: save_meta(
+                db, phase='building', started_at=meta.get('started_at') or now()))
         while True:
-            page = provider.agent_document_catalog(cursor, 100)
-            items = page.get('items') if isinstance(page, dict) else None
-            if not isinstance(items, list):
-                raise RuntimeError('Invalid document catalog page')
-            for item in items:
-                number, version = str(item.get('number') or ''), str(item.get('version') or '')
-                state = str(item.get('state') or '')
-                if not re.fullmatch(r'[0-9]{1,64}', number):
-                    continue
-                error = 'missing_version' if state in INDEXABLE and not version else None
-                if state not in INDEXABLE:
-                    remove_document(db, number)
-                db.execute('INSERT INTO catalog(number,version,state,source,seen_at,error) VALUES(?,?,?,?,?,?) '
-                           'ON CONFLICT(number) DO UPDATE SET version=excluded.version,state=excluded.state,'
-                           'source=excluded.source,seen_at=excluded.seen_at,error=CASE '
-                           "WHEN catalog.version IS excluded.version AND excluded.state IN ('ready','partial') "
-                           'THEN catalog.error ELSE excluded.error END',
-                           (number, version or None, state or 'unknown', item.get('source'), now(), error))
-            cursor = page.get('cursor', cursor)
-            more = bool(page.get('more'))
-            total = page.get('total')
-            save_meta(db, catalog_cursor=cursor, checked_at=now(), error=None,
-                      **({'catalog_total': total} if isinstance(total, int) and total >= 0 else {}),
-                      **({} if more else {'phase': 'ready', 'synced_at': now()}))
-            db.commit()
+            cursor, more = catalog_step(db, provider, cursor)
             # Commit discovery before reading bodies; a crash cannot lose a failed item
             # behind the cursor. At the catalog tail, drain all currently due work.
             while True:
@@ -284,22 +306,20 @@ def run_fulltext_index(config, max_rows=None, once=False, providers=None, retry_
                 if more or not attempted or (max_rows is not None and processed >= max_rows):
                     break
             if max_rows is not None and processed >= max_rows:
-                return status_from(db)
+                return retry_database('fulltext.status', lambda: status_from(db))
             if not more:
                 if once:
-                    return status_from(db)
+                    return retry_database('fulltext.status', lambda: status_from(db))
                 time.sleep(30)
     except BaseException as failure:
-        db.rollback()
+        rolled_back = cleanup(db, 'rollback')
         try:
-            save_meta(db, error=type(failure).__name__, checked_at=now())
-            db.commit()
-        except sqlite3.Error:
-            pass
+            if rolled_back and not transient_database_error(failure):
+                save_meta(db, error=type(failure).__name__, checked_at=now())
+                db.commit()
+        except BaseException:
+            cleanup(db, 'rollback')
         raise
-    finally:
-        db.close()
-        lock.close()
 
 
 # ---------- Coverage ----------

@@ -4,7 +4,6 @@ import hashlib
 import json
 import re
 import shutil
-import sqlite3
 import time
 import threading
 from collections import OrderedDict
@@ -12,7 +11,8 @@ from concurrent.futures import Future
 from contextlib import closing
 from datetime import datetime, timezone
 from html import unescape
-from .settings import connect, state_dir
+from .settings import (WRITER_BUSY_TIMEOUT, cleanup, connect, managed, mysql_transaction,
+                       retry_database, sqlite_busy, sqlite_transaction, state_dir, transient_database_error)
 from .venues import parse_venue_any, add_filter as add_venue_filter
 from .query import article_number, describe, fts_expression, normalize_doi, parse
 
@@ -138,13 +138,15 @@ def put_rows(db, rows):
     sync_rows(db, rows)
 
 
-def refresh_overview(store, db):
+def refresh_overview(config, db):
     from ..engine import Service
-    summary = Service(store.config, store=store).summary()
-    venues = store.execute('SELECT kind,COUNT(*) AS n FROM venues GROUP BY kind')
-    definitions = store.execute('SELECT kind,number,data FROM venues')
-    queue = store.execute('SELECT COUNT(*) AS n,MIN(changed_at) AS oldest FROM web_index_queue')[0]
-    store.db.commit()
+    def read(store):
+        summary = Service(store.config, store=store).summary()
+        venues = store.execute('SELECT kind,COUNT(*) AS n FROM venues GROUP BY kind')
+        definitions = store.execute('SELECT kind,number,data FROM venues')
+        queue = store.execute('SELECT COUNT(*) AS n,MIN(changed_at) AS oldest FROM web_index_queue')[0]
+        return summary, venues, definitions, queue
+    summary, venues, definitions, queue = mysql_transaction(config, 'index.overview.read', read, snapshot=True)
     members = []
     for venue in definitions:
         data = json.loads(venue['data'])
@@ -152,35 +154,35 @@ def refresh_overview(store, db):
         for history in data.get('titleHistory', []):
             if isinstance(history, dict) and history.get('publicationNumber'):
                 members.append((venue['kind'], venue['number'], str(history['publicationNumber'])))
-    db.executemany('INSERT OR IGNORE INTO venue_members(kind,series,member) VALUES(?,?,?)', members)
-    save_meta(db, overview={**summary, 'venues': venues, 'sampled_at': now()},
-              backlog=queue['n'], oldest_event=str(queue['oldest']) if queue['oldest'] else None,
-              checked_at=now())
-    db.commit()
+    def write():
+        db.executemany('INSERT OR IGNORE INTO venue_members(kind,series,member) VALUES(?,?,?)', members)
+        save_meta(db, overview={**summary, 'venues': venues, 'sampled_at': now()},
+                  backlog=queue['n'], oldest_event=str(queue['oldest']) if queue['oldest'] else None,
+                  checked_at=now())
+    sqlite_transaction(db, 'index.overview.write', write)
 
 
-def consume(store, db, limit=500):
+def consume(config, db, limit=500):
     # Read the event version and current record in a single database snapshot.
-    store.db.rollback()
-    events = store.execute('SELECT number,token FROM web_index_queue ORDER BY changed_at,number LIMIT %s', (limit,))
+    def read(store):
+        events = store.execute('SELECT number,token FROM web_index_queue ORDER BY changed_at,number LIMIT %s', (limit,))
+        numbers = [e['number'] for e in events]
+        rows = (store.execute('SELECT * FROM papers WHERE number IN (' + ','.join(['%s'] * len(numbers)) + ')', numbers)
+                if numbers else [])
+        return events, rows
+    events, rows = mysql_transaction(config, 'index.queue.read', read, snapshot=True)
     if not events:
-        store.db.commit()
         return 0
     numbers = [e['number'] for e in events]
-    rows = store.execute('SELECT * FROM papers WHERE number IN (' + ','.join(['%s'] * len(numbers)) + ')', numbers)
-    store.db.commit()
-    try:
+    def write():
         put_rows(db, rows)
         present = {r['number'] for r in rows}
         db.executemany('DELETE FROM docs WHERE number=?', [(n,) for n in numbers if n not in present])
         save_meta(db, synced_at=now())
-        db.commit()
-    except Exception:
-        db.rollback()
-        raise
+    sqlite_transaction(db, 'index.queue.write', write)
     # A newer event must survive acknowledgement of this version.
-    store.many('DELETE FROM web_index_queue WHERE number=%s AND token=%s', [(e['number'], e['token']) for e in events])
-    store.db.commit()
+    mysql_transaction(config, 'index.queue.ack', lambda store: store.many(
+        'DELETE FROM web_index_queue WHERE number=%s AND token=%s', [(e['number'], e['token']) for e in events]))
     return len(events)
 
 
@@ -200,96 +202,94 @@ def initialize_indexing(config):
 
 
 def run_index(config, max_rows=None, once=False):
-    from ..store import Store
-    lock = (state_dir() / 'index.lock').open('a')
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise RuntimeError('Another search indexer is running') from None
-    store = Store(config)
-    db = connect('search.sqlite')
+    with managed((state_dir() / 'index.lock').open('a')) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('Another search indexer is running') from None
+        with managed(retry_database('index.open', lambda: connect(
+                'search.sqlite', busy_timeout=WRITER_BUSY_TIMEOUT))) as db:
+            return _run_index(config, db, max_rows, once)
+
+
+def _run_index(config, db, max_rows, once):
+    def write_meta(**values):
+        sqlite_transaction(db, 'index.metadata', lambda: save_meta(db, **values))
+
     try:
         db.execute('PRAGMA cache_size=-524288')
         from .capture import require_ready, seed_missed
-        require_ready(store)
-        store.db.commit()
-        initialize(db)
-        meta = metadata(db)
-        seed_missed(config, store, db, meta)
-        meta = metadata(db)
+        mysql_transaction(config, 'index.capture.check', require_ready)
+        retry_database('index.initialize', lambda: initialize(db), rollback=db.rollback)
+        meta = retry_database('index.metadata.read', lambda: metadata(db))
+        if meta.get('capture_seeded_version') != 1:
+            retry_database('index.capture.seed', lambda: mysql_transaction(
+                config, 'index.capture.seed', lambda store: seed_missed(config, store, db, metadata(db))),
+                rollback=db.rollback, retry_if=sqlite_busy)
+            meta = retry_database('index.metadata.read', lambda: metadata(db))
         processed = 0
         last_report = time.monotonic()
         last_refresh = 0
         if meta.get('phase') != 'ready':
             last = meta.get('last_number', '')
             indexed = meta.get('indexed', 0)
-            refresh_overview(store, db)
+            refresh_overview(config, db)
             last_refresh = time.monotonic()
-            save_meta(db, phase='building', started_at=meta.get('started_at') or now())
-            db.commit()
+            write_meta(phase='building', started_at=meta.get('started_at') or now())
             while True:
                 if shutil.disk_usage(state_dir()).free < 20 * 1024**3:
                     raise OSError('Search index paused: less than 20 GiB free on the index volume')
                 batch = min(1000, max_rows - processed) if max_rows is not None else 1000
                 if batch <= 0:
                     return {'phase': 'building', 'indexed': indexed}
-                rows = store.execute('SELECT * FROM papers WHERE number>%s ORDER BY number LIMIT %s', (last, batch))
-                store.db.commit()
+                rows = mysql_transaction(config, 'index.scan.read', lambda store, last=last, batch=batch: store.execute(
+                    'SELECT * FROM papers WHERE number>%s ORDER BY number LIMIT %s', (last, batch)), snapshot=True)
                 if not rows:
                     break
-                try:
+                def write_batch(rows=rows, indexed=indexed):
                     put_rows(db, rows)
-                    last = rows[-1]['number']
-                    indexed += len(rows)
-                    processed += len(rows)
-                    save_meta(db, last_number=last, indexed=indexed, checked_at=now())
-                    db.commit()
-                except Exception:
-                    db.rollback()
-                    raise
+                    save_meta(db, last_number=rows[-1]['number'], indexed=indexed + len(rows), checked_at=now())
+                sqlite_transaction(db, 'index.scan.write', write_batch)
+                last = rows[-1]['number']
+                indexed += len(rows)
+                processed += len(rows)
                 if time.monotonic() - last_report > 10:
                     print(json.dumps({'phase': 'building', 'indexed': indexed, 'last_number': last}), flush=True)
                     last_report = time.monotonic()
                 if time.monotonic() - last_refresh > 60:
-                    refresh_overview(store, db)
+                    refresh_overview(config, db)
                     last_refresh = time.monotonic()
-            save_meta(db, phase='catching_up')
-            db.commit()
-            while consume(store, db):
+            write_meta(phase='catching_up')
+            while consume(config, db):
                 pass
             count = db.execute('SELECT COUNT(*) FROM docs').fetchone()[0]
-            save_meta(db, phase='ready', indexed=count, completed_at=now(), error=None)
-            db.commit()
+            write_meta(phase='ready', indexed=count, completed_at=now(), error=None)
         while True:
-            changed = consume(store, db)
+            changed = consume(config, db)
             from .authors import backfill_step
-            author_progress = backfill_step(store, db)
+            author_progress = backfill_step(config, db)
             if author_progress and time.monotonic() - last_report > 10:
                 current = metadata(db)
                 print(json.dumps({'phase': 'author_backfill', 'papers': current.get('authors_papers_seen', 0),
                                   'signatures': current.get('authors_signatures_seen', 0)}), flush=True)
                 last_report = time.monotonic()
             if time.monotonic() - last_refresh > 60:
-                refresh_overview(store, db)
-                save_meta(db, indexed=db.execute('SELECT COUNT(*) FROM docs').fetchone()[0], error=None)
-                db.commit()
+                refresh_overview(config, db)
+                write_meta(indexed=db.execute('SELECT COUNT(*) FROM docs').fetchone()[0], error=None)
                 last_refresh = time.monotonic()
             if once:
                 return metadata(db)
             if not changed and not author_progress:
                 time.sleep(2)
     except BaseException as error:
-        db.rollback()
+        rolled_back = cleanup(db, 'rollback')
         try:
-            save_meta(db, error=type(error).__name__, checked_at=now())
-            db.commit()
-        except sqlite3.Error:
-            pass
+            if rolled_back and not transient_database_error(error):
+                save_meta(db, error=type(error).__name__, checked_at=now())
+                db.commit()
+        except BaseException:
+            cleanup(db, 'rollback')
         raise
-    finally:
-        db.close()
-        store.close()
-        lock.close()
 
 
 def filter_clauses(db, params, years, venue_any):

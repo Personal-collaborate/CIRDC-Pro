@@ -6,7 +6,7 @@ import time
 from contextlib import closing
 from datetime import datetime, timezone
 from html import unescape
-from .settings import connect
+from .settings import connect, mysql_transaction, retry_database, sqlite_busy
 
 
 def clean(value):
@@ -99,7 +99,12 @@ def sync_rows(db, rows, build_entities=True):
     return signatures
 
 
-def backfill_step(store, db, limit=1000):
+def backfill_step(config, db, limit=1000):
+    return retry_database('index.authors', lambda: _backfill_step(config, db, limit),
+                          rollback=db.rollback, retry_if=sqlite_busy)
+
+
+def _backfill_step(config, db, limit):
     from .index import metadata, save_meta
     meta = metadata(db)
     if meta.get('authors_phase') == 'ready':
@@ -113,10 +118,9 @@ def backfill_step(store, db, limit=1000):
         save_meta(db, authors_bulk_v2=True)
         db.commit()
     last = meta.get('authors_last_number', '')
-    store.db.rollback()
-    rows = store.execute("SELECT number,JSON_EXTRACT(data,'$.authors') AS author_data FROM papers "
-                         'WHERE number>%s ORDER BY number LIMIT %s', (last, limit))
-    store.db.commit()
+    rows = mysql_transaction(config, 'index.authors.read', lambda store: store.execute(
+        "SELECT number,JSON_EXTRACT(data,'$.authors') AS author_data FROM papers "
+        'WHERE number>%s ORDER BY number LIMIT %s', (last, limit)), snapshot=True)
     if not rows:
         save_meta(db, authors_phase='consolidating')
         db.commit()

@@ -208,7 +208,8 @@ def test_journal_filter_keeps_early_access_records(website):
     assert search({'q':'Magazine','kind':'Journals'})['items'][0]['number']=='998'
 
 
-def test_index_ack_failure_and_newer_event_are_recoverable(website):
+def test_index_ack_failure_and_newer_event_are_recoverable(website,monkeypatch):
+    import cirdc.web.index as index
     class Source:
         class DB:
             def rollback(self): pass
@@ -222,12 +223,13 @@ def test_index_ack_failure_and_newer_event_are_recoverable(website):
             if self.ack_fails:raise OSError('Simulated MySQL acknowledgement failure')
             for n,t in params:self.events=[e for e in self.events if (e['number'],e['token'])!=(n,t)]
     store=Source()
+    monkeypatch.setattr(index,'mysql_transaction',lambda config,phase,action,**kwargs:action(store))
     with closing(connect('search.sqlite')) as db:
-        with pytest.raises(OSError):consume(store,db)
+        with pytest.raises(OSError):consume(website,db)
         assert search({'q':'RecoveredDoc'})['items']
         assert store.events
         store.ack_fails=False
-        consume(store,db)
+        consume(website,db)
         assert not store.events
         assert len(search({'q':'RecoveredDoc'})['items'])==1
 

@@ -7,6 +7,27 @@ from .api import invoke, result
 from .config import Config
 
 
+def diagnostic(error, command, phase):
+    """Allowlisted metadata only: never format exception args or traceback text."""
+    details = {'command': command, 'phase': getattr(error, 'indexer_phase', phase),
+               'exception_module': type(error).__module__, 'exception_class': type(error).__name__}
+    errno = getattr(error, 'errno', None)
+    if type(errno) is not int and type(error).__module__.startswith('pymysql.'):
+        errno = error.args[0] if error.args else None
+    if type(errno) is int:
+        details['errno'] = errno
+    code = getattr(error, 'sqlite_errorcode', None)
+    if type(code) is int:
+        details['sqlite_errorcode'] = code
+    trace = error.__traceback__
+    if trace:
+        while trace.tb_next:
+            trace = trace.tb_next
+        details['location'] = {'file': Path(trace.tb_frame.f_code.co_filename).name,
+                               'function': trace.tb_frame.f_code.co_name, 'line': trace.tb_lineno}
+    return details
+
+
 def parser():
     p = argparse.ArgumentParser(prog='cirdc', description='IEEE publication and article metadata maintenance')
     p.add_argument('--config')
@@ -64,8 +85,10 @@ def main(argv=None):
     previous_config = os.environ.get('CIRDC_CONFIG')
     if filename:
         os.environ['CIRDC_CONFIG'] = str(Path(filename).expanduser().resolve())
-    config = Config.load(filename)
+    phase = 'config.load'
     try:
+        config = Config.load(filename)
+        phase = args.get('action', command)
         if command == 'author':
             from .author_cli import invoke_author
             value = invoke_author(config=config, **args)
@@ -95,6 +118,7 @@ def main(argv=None):
         return 1 if value.get('status') == 'error' else 2 if value.get('status') == 'not_ready' else 0
     except Exception as error:
         # Never expose SQL connection parameters or upstream HTML through the interface.
+        print(json.dumps({'diagnostic': diagnostic(error, command, phase)}), file=sys.stderr)
         print(json.dumps(result({'status': 'error', 'error_type': type(error).__name__,
                                  'code': getattr(error, 'code', 'operation_failed'),
                                  'message': 'Operation failed. Run cirdc doctor and inspect the task state.'})))
