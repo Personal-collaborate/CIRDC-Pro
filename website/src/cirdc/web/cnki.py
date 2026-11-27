@@ -262,7 +262,13 @@ class Catalog:
             charset="utf8mb4", cursorclass=pymysql.cursors.DictCursor,
             connect_timeout=8, read_timeout=8, write_timeout=8,
         )) as db, db.cursor() as cur:
-            cur.execute("SET SESSION MAX_EXECUTION_TIME=8000")
+            try:
+                cur.execute("SET SESSION MAX_EXECUTION_TIME=8000")
+            except pymysql.err.OperationalError as exc:
+                if exc.args and exc.args[0] == 1193:
+                    cur.execute("SET SESSION max_statement_time=8")
+                else:
+                    raise
             cur.execute("SET TRANSACTION READ ONLY")
             cur.execute("SELECT application,instance_id,schema_version FROM cnki_identity WHERE singleton=1")
             identity = cur.fetchone()

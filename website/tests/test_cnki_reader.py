@@ -4,6 +4,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+import pymysql
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
@@ -284,7 +285,9 @@ class _MySQLCursor:
         pass
     def execute(self, sql, args=()):
         self.db.log.append((sql, args))
-        if sql in ('SET SESSION MAX_EXECUTION_TIME=8000', 'SET TRANSACTION READ ONLY'):
+        if sql == 'SET SESSION MAX_EXECUTION_TIME=8000' and getattr(self.db, 'mariadb_mode', False):
+            raise pymysql.err.OperationalError(1193, "Unknown system variable 'MAX_EXECUTION_TIME'")
+        if sql in ('SET SESSION MAX_EXECUTION_TIME=8000', 'SET SESSION max_statement_time=8', 'SET TRANSACTION READ ONLY'):
             return
         assert sql.startswith('SELECT '), 'Read-only adapter attempted a mutation'
         assert any(q == 'SET TRANSACTION READ ONLY' for q, _ in self.db.log)
@@ -337,6 +340,18 @@ def test_mysql_detail_alias_reference_reads_and_index_aggregates_are_select_only
         assert client.get('/api/cnki/overview').json()['indexed'] == 3
     assert connections and all(db.rolled_back for db in connections)
     assert all(sql.startswith(('SELECT ', 'SET ')) for db in connections for sql, _ in db.log)
+
+    # Verify MariaDB 10.x fallback when MAX_EXECUTION_TIME raises errno 1193
+    mariadb_conns = []
+    def connect_mariadb(**options):
+        db = _MySQLConnection(config['index_path'], config['database_id'])
+        db.mariadb_mode = True
+        mariadb_conns.append(db)
+        return db
+    monkeypatch.setattr(cnki.pymysql, 'connect', connect_mariadb)
+    with TestClient(Starlette(routes=routes(Catalog(profile)))) as client:
+        assert client.get('/api/cnki/papers/1').json()['paper']['paper_id'] == '1'
+    assert any(sql == 'SET SESSION max_statement_time=8' for db in mariadb_conns for sql, _ in db.log)
 
 
 def test_identity_failures_query_errors_and_no_implicit_database_creation(cnki_catalog, monkeypatch, tmp_path):
