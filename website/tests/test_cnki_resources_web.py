@@ -1,7 +1,13 @@
 """Synthetic reading bundles served through the real read-only CNKI routes."""
 import hashlib
+import io
 import json
+import os
+import time
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 import pymupdf as fitz
 import pytest
@@ -11,6 +17,8 @@ from test_cnki_reader import cnki_catalog as cnki_catalog  # noqa: PLC0414 - pyt
 
 from cirdc.web import cnki, cnki_resources
 from cirdc.web.cnki_bundle.builder import build_bundle, safe_item_key
+
+ARCHIVES = '/api/resources/cnki/archives'
 
 
 def _pdf(path):
@@ -67,6 +75,7 @@ def test_ready_bundle_document_body_assets_pdf_headers_ranges_and_gets_never_wri
         state = client.get('/api/cnki/papers/1/resources').json()
         assert state['state'] == 'ready' and state['reading_ready']
         assert state['resources']['pdf']['reader_url'] == '/api/cnki/papers/1/pdf/reader'
+        assert state['resources']['pdf']['archive_prepare_url'] == ARCHIVES
         doc = client.get('/api/cnki/papers/1/document').json()['document']
         assert doc['version'] == version and doc['toc'][0]['title'] == 'Introduction'
         assert str(target) not in json.dumps(doc)
@@ -86,6 +95,21 @@ def test_ready_bundle_document_body_assets_pdf_headers_ranges_and_gets_never_wri
         assert client.get('/api/cnki/papers/1/files/pdf', headers={'Range': 'bytes=-10'}).content == pdf.content[-10:]
         head = client.head('/api/cnki/papers/1/files/pdf')
         assert head.status_code == 200 and head.content == b'' and int(head.headers['content-length']) == len(pdf.content)
+        alias = state['resources']['pdf']['resource_url']
+        assert alias == '/api/resources/cnki/papers/1/pdf'
+        alias_pdf = client.get(alias)
+        assert alias_pdf.content == pdf.content
+        for response, status, length in ((alias_pdf, 200, len(pdf.content)),
+                                         (client.head(alias), 200, len(pdf.content)),
+                                         (client.get(alias, headers={'Range': 'bytes=0-9'}), 206, 10),
+                                         (client.head(alias, headers={'Range': 'bytes=0-9'}), 206, 10)):
+            assert response.status_code == status
+            assert response.headers['content-type'] == 'application/pdf'
+            assert response.headers['accept-ranges'] == 'bytes'
+            assert int(response.headers['content-length']) == length
+            for header, value in cnki_resources.BASE_HEADERS.items():
+                assert response.headers[header] == value
+        assert client.post(alias).status_code == 405
         assert client.get('/api/cnki/papers/1/files/pdf?download=1').headers['content-disposition'].startswith('attachment;')
         for bad_range in ('bytes=99999999-', 'bytes=1-0', 'bytes=0-1,4-5', 'bytes=-0'):
             assert client.get('/api/cnki/papers/1/files/pdf', headers={'Range': bad_range}).status_code == 416
@@ -98,10 +122,179 @@ def test_ready_bundle_document_body_assets_pdf_headers_ranges_and_gets_never_wri
             assert client.post('/api/cnki/papers/1/' + suffix).status_code == 405
         assert client.get('/api/cnki/papers?has_fulltext=1').json()['total'] == 1
         assert client.get('/api/cnki/papers?has_fulltext=0').json()['total'] == 2
-        assert client.get('/api/cnki/overview').json()['fulltext_ready'] == 1
+        overview = client.get('/api/cnki/overview').json()
+        assert overview['fulltext_ready_total'] == overview['fulltext_ready'] == 1
+        assert overview['papers_total'] == overview['indexed'] == 3
         detail = client.get('/api/cnki/papers/1').json()['paper']
         assert detail['has_document'] and detail['has_fulltext'] and detail['abstract_state'] == 'pending'
     assert _snapshot(tmp_path) == before
+
+
+@pytest.fixture
+def archive_site(reading, tmp_path, monkeypatch):
+    monkeypatch.setenv('CIRDC_WEB_STATE', str(tmp_path / 'web'))
+    return Starlette(routes=cnki.routes(reading[0])), tmp_path / 'web' / 'cnki-archives'
+
+
+def test_cnki_archives_store_verified_pdfs_and_record_skips(reading, archive_site, tmp_path):
+    catalog, provider, bundle, _ = reading
+    app, directory = archive_site
+    source = tmp_path / 'source.pdf'
+    _pdf(source)
+    missing = build_bundle(source, provider.root, {**catalog.resource_paper(2), 'paper_id': 2})
+    (Path(missing['bundle']) / 'original/paper.pdf').unlink()
+    corrupt = build_bundle(source, provider.root, {**catalog.resource_paper(3), 'paper_id': 3})
+    corrupt_pdf = Path(corrupt['bundle']) / 'original/paper.pdf'
+    corrupt_pdf.write_bytes(source.read_bytes() + b'changed since import')
+    original = (bundle / 'original/paper.pdf').read_bytes()
+    before = _snapshot(provider.root)
+    with TestClient(app) as client:
+        result = client.post(ARCHIVES, json={'items': [
+            {'number': 'cnki:1', 'filename': '2024_电路_A\u030a.PDF'}, '2', 3, 'cnki:999',
+        ]})
+        assert result.status_code == 200
+        value = result.json()
+        assert value['ready'] == value['ready_count'] == 1
+        assert value['total_bytes'] == len(original)
+        assert value['skipped'] == [{'number': '2', 'code': 'file_missing'},
+                                    {'number': '3', 'code': 'file_unavailable'},
+                                    {'number': 'cnki:999', 'code': 'not_available'}]
+        href = value['download_href']
+        assert href == value['archive_url']
+        token = href.rsplit('/', 1)[1]
+        stored = directory / (token + '.zip')
+        assert (directory.stat().st_mode & 0o777, stored.stat().st_mode & 0o777) == (0o700, 0o600)
+        assert not list(directory.glob('*.part'))
+        downloaded = client.get(href)
+        assert downloaded.status_code == 200
+        assert downloaded.headers['content-type'] == 'application/zip'
+        assert downloaded.headers['cache-control'] == 'private, no-store'
+        assert downloaded.headers['content-disposition'] == f'attachment; filename="cirdc-cnki-{token[:8]}.zip"'
+        with zipfile.ZipFile(io.BytesIO(downloaded.content)) as archive:
+            filename = '2024_电路_Å.PDF'
+            assert archive.namelist() == [filename, '_download_report.json']
+            assert all(member.compress_type == zipfile.ZIP_STORED for member in archive.infolist())
+            assert archive.read(filename) == original
+            assert json.loads(archive.read('_download_report.json')) == {
+                'files': [{'number': 'cnki:1', 'filename': filename, 'bytes': len(original)}],
+                'skipped': value['skipped'],
+            }
+        assert client.head('/api/resources/cnki/papers/3/pdf').status_code == 409
+        corrupt_pdf.write_bytes(b'junk' + source.read_bytes())
+        manifest_path = corrupt_pdf.parent.parent / 'manifest.json'
+        manifest = json.loads(manifest_path.read_text())
+        manifest['conversion']['sha256'] = hashlib.sha256(corrupt_pdf.read_bytes()).hexdigest()
+        manifest_path.write_text(json.dumps(manifest))
+        signature_check = client.post(ARCHIVES, json={'paper_ids': ['cnki:3']})
+        assert signature_check.json() == {
+            'ready': 0, 'ready_count': 0, 'total_bytes': 0, 'download_href': None, 'archive_url': None,
+            'skipped': [{'number': 'cnki:3', 'code': 'file_unavailable'}],
+        }
+        assert list(directory.glob('*.zip')) == [stored]
+    after = _snapshot(provider.root)
+    changed_by_test = {str(path.relative_to(provider.root)) for path in (corrupt_pdf, manifest_path)}
+    assert {name for name in before if before[name] != after[name]} == changed_by_test
+
+
+@pytest.mark.parametrize(('payload', 'code'), [
+    ([], 'invalid_archive_request'),
+    ({'items': []}, 'invalid_archive_request'),
+    ({'paper_ids': '1'}, 'invalid_archive_request'),
+    ({'items': [1], 'extra': True}, 'invalid_archive_request'),
+    ({'items': [1], 'paper_ids': [1]}, 'invalid_archive_request'),
+    ({'items': [True]}, 'invalid_archive_request'),
+    ({'items': ['01']}, 'invalid_archive_request'),
+    ({'items': ['cnki:1', 1]}, 'invalid_archive_request'),
+    ({'items': [{'number': 1, 'paper_id': 1}]}, 'invalid_archive_request'),
+    ({'items': [{'number': 1, 'extra': 9}]}, 'invalid_archive_request'),
+    ({'items': list(range(1, 102))}, 'too_many_archive_items'),
+    ({'items': [{'number': 1, 'filename': 'Straße.pdf'}, {'number': 2, 'filename': 'STRASSE.pdf'}]},
+     'duplicate_archive_filename'),
+    ({'items': [1, {'number': 2, 'filename': 'CNKI-1.PDF'}]}, 'duplicate_archive_filename'),
+])
+def test_cnki_archive_request_validation(archive_site, payload, code):
+    app, directory = archive_site
+    with TestClient(app) as client:
+        result = client.post(ARCHIVES, json=payload)
+    assert result.status_code == 422 and result.json() == {'error': code}
+    assert not directory.exists()
+
+
+@pytest.mark.parametrize('filename', [
+    None, 123, '.pdf', 'file.txt', '../file.pdf', r'folder\file.pdf', ' file.pdf', 'file.pdf ', '.file.pdf',
+    'con.report.pdf', 'LPT9.pdf', 'a..pdf', 'a .pdf', 'a:b.pdf', 'a\x00b.pdf', 'a\u202eb.pdf', 'a\u2066b.pdf',
+    '中' * 79 + '.pdf',
+])
+def test_cnki_archive_rejects_unsafe_filename(archive_site, filename):
+    with TestClient(archive_site[0]) as client:
+        result = client.post(ARCHIVES, json={'items': [{'paper_id': 1, 'filename': filename}]})
+    assert result.status_code == 422 and result.json() == {'error': 'invalid_archive_filename'}
+
+
+def test_cnki_archive_lifetime_and_peer_and_global_capacity(archive_site):
+    app, directory = archive_site
+    payload = {'paper_ids': [1]}
+    with TestClient(app) as one, TestClient(app, client=('other-peer', 50000)) as two:
+        hrefs = [one.post(ARCHIVES, json=payload).json()['archive_url'] for _ in range(8)]
+        limited = one.post(ARCHIVES, json=payload)
+        assert limited.status_code == 429 and limited.json() == {'error': 'too_many_archives'}
+        allowed = two.post(ARCHIVES, json=payload)
+        assert allowed.status_code == 200
+        first = directory / (hrefs[0].rsplit('/', 1)[1] + '.zip')
+        expired = time.time() - 3601
+        os.utime(first, (expired, expired))
+        assert one.get(ARCHIVES + '/invalid').json() == {'error': 'archive_expired'}
+        assert not first.exists()
+        assert one.get(hrefs[0]).status_code == 404
+        assert one.post(ARCHIVES, json=payload).status_code == 200
+        for i in range(55):
+            (directory / f'{i:032x}.zip').touch()
+        assert two.post(ARCHIVES, json=payload).status_code == 429
+        stale = directory / f'{0:032x}.zip'
+        os.utime(stale, (expired, expired))
+        assert two.post(ARCHIVES, json=payload).status_code == 200
+        assert not stale.exists()
+
+
+def test_cnki_archive_counts_concurrent_preparation_against_capacity(archive_site, monkeypatch):
+    app, directory = archive_site
+    entered, finish = Event(), Event()
+    write = cnki_resources._write_archive
+
+    def delayed_write(*args):
+        entered.set()
+        assert finish.wait(timeout=5)
+        return write(*args)
+
+    monkeypatch.setattr(cnki_resources, '_write_archive', delayed_write)
+    monkeypatch.setattr(cnki_resources, 'ARCHIVES_PER_PEER', 1)
+    with TestClient(app) as one, TestClient(app) as two, ThreadPoolExecutor(1) as pool:
+        first = pool.submit(one.post, ARCHIVES, json={'paper_ids': [1]})
+        try:
+            assert entered.wait(timeout=5)
+            assert two.post(ARCHIVES, json={'paper_ids': [1]}).status_code == 429
+        finally:
+            finish.set()
+        assert first.result(timeout=5).status_code == 200
+    assert len(list(directory.glob('*.zip'))) == 1
+    assert not list(directory.glob('*.part'))
+
+
+def test_cnki_archive_rechecks_pdf_bytes_even_if_size_and_mtime_are_preserved(reading, archive_site):
+    _, _, bundle, _ = reading
+    pdf = bundle / 'original/paper.pdf'
+    alias = '/api/resources/cnki/papers/1/pdf'
+    with TestClient(archive_site[0]) as client:
+        assert client.head(alias).status_code == 200
+        before = pdf.stat()
+        original = pdf.read_bytes()
+        pdf.write_bytes(original[:-1] + b'X')
+        os.utime(pdf, ns=(before.st_atime_ns, before.st_mtime_ns))
+        assert client.head(alias).status_code == 409
+        value = client.post(ARCHIVES, json={'paper_ids': [1]}).json()
+        assert value['ready'] == 0
+        assert value['skipped'] == [{'number': '1', 'code': 'file_unavailable'}]
+        assert not list(archive_site[1].iterdir())
 
 
 def test_missing_not_configured_pdf_only_and_pinned_old_renderings(cnki_catalog, tmp_path):

@@ -4,12 +4,18 @@ import {coverageDisplay} from './resourceCoverage';
 import {fmt,time} from './format';
 import type {Index,Overview} from './types';
 
+export type CnkiOverviewCount={papers_total:number;fulltext_ready_total?:number};
+
 /** `arxiv` (the indexed arXiv count) switches the venue counts to one count per source, for the unified search. */
-export function OverviewCards({overview,compact=false,arxiv}:{overview?:Overview;compact?:boolean;arxiv?:number|null}){
+export function OverviewCards({overview,compact=false,arxiv,cnki}:{overview?:Overview;compact?:boolean;arxiv?:number|null;cnki?:CnkiOverviewCount|null}){
  if(!overview)return null;
  const n=(kind:string)=>overview.venues.find(v=>v.kind===kind)?.n||0;
  const metrics=overview.resource_coverage?.length?overview.resource_coverage:[undefined];
- const cells:{label:string;value:string;hint?:string;tooltip?:string;coverage?:boolean}[]=arxiv!==undefined?[{label:t('IEEE 论文'),value:fmt(overview.papers)},{label:t('arXiv 论文'),value:arxiv===null?'—':fmt(arxiv)}]:[{label:t('论文记录'),value:fmt(overview.papers)},{label:t('期刊'),value:fmt(n('Journals'))},{label:t('会议系列'),value:fmt(n('Conferences'))}];
+ const cells:{label:string;value:string;hint?:string;tooltip?:string;coverage?:boolean;showHint?:boolean}[]=arxiv!==undefined?[{label:t('IEEE 论文'),value:fmt(overview.papers)},{label:t('arXiv 论文'),value:arxiv===null?'—':fmt(arxiv)}]:[{label:t('论文记录'),value:fmt(overview.papers)},{label:t('期刊'),value:fmt(n('Journals'))},{label:t('会议系列'),value:fmt(n('Conferences'))}];
+ if(arxiv!==undefined&&cnki!==undefined){
+  const hint=typeof cnki?.fulltext_ready_total==='number'?t('全文就绪 {n} 篇',{n:fmt(cnki.fulltext_ready_total)}):undefined;
+  cells.push({label:t('知网硕博'),value:cnki===null?'—':fmt(cnki.papers_total),hint,tooltip:hint,showHint:true});
+ }
  for(const metric of metrics){
   const coverage=coverageDisplay(metric,overview.papers,locale());
   const label=metric?localizedText(metric.label_i18n,metric.label||t('阅读资料覆盖率')):t('阅读资料覆盖率');
@@ -18,7 +24,7 @@ export function OverviewCards({overview,compact=false,arxiv}:{overview?:Overview
   const tooltip=[explanation,coverage.count===null?'':hint,metric?.sampled_at?t('登记时间：')+time(metric.sampled_at):''].filter(Boolean).join(' · ');
   cells.push({label,value:coverage.rate,hint,tooltip,coverage:true});
  }
- return <div className={'stats'+(compact?' stats-compact':'')} role="group" aria-label={t('数据库概览')} tabIndex={compact?0:undefined} style={{'--overview-columns':cells.length} as React.CSSProperties}>{cells.map((cell,index)=><div className={'stat'+(cell.coverage?' stat-coverage':'')} key={index} title={cell.tooltip||cell.hint||undefined}><span>{cell.label}</span><strong>{cell.value}</strong>{cell.hint&&(!compact||cell.coverage)&&<small>{cell.hint}</small>}</div>)}</div>;
+ return <div className={'stats'+(compact?' stats-compact':'')} role="group" aria-label={t('数据库概览')} tabIndex={compact?0:undefined} style={{'--overview-columns':cells.length} as React.CSSProperties}>{cells.map((cell,index)=><div className={'stat'+(cell.coverage?' stat-coverage':'')} key={index} title={cell.tooltip||cell.hint||undefined}><span>{cell.label}</span><strong>{cell.value}</strong>{cell.hint&&(!compact||cell.coverage||cell.showHint)&&<small>{cell.hint}</small>}</div>)}</div>;
 }
 export function IndexStatus({index}:{index?:Index}){
  if(!index)return null;

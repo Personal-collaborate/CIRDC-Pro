@@ -70,6 +70,12 @@ function CnkiDetail(){
  const [abstractExpanded,setAbstractExpanded]=useState(true);
  const [abstractEnExpanded,setAbstractEnExpanded]=useState(true);
  const pageTop=useRef<HTMLHeadingElement>(null);
+ const readerRef=useRef<HTMLDivElement>(null);
+ const documentReady=paper?.resources?.resources?.document?.state==='ready';
+ const scrollToReader=useCallback(()=>{
+  if(location.hash==='#reader')readerRef.current?.scrollIntoView({block:'start'});
+ },[]);
+ useEffect(()=>{if(documentReady)scrollToReader();},[documentReady,scrollToReader]);
  const {layout,update,reset}=useReaderLayout();
 
  useEffect(()=>{
@@ -141,7 +147,7 @@ function CnkiDetail(){
        <p className="abstract"><AbstractText value={paper.abstract_en}/></p>
       </div>
      </section>}
-     {paper.resources?.resources?.document?.state==='ready'&&<Suspense fallback={<p role="status">{t('正在加载正文…')}</p>}><DocumentReader resource={{href:base+'/document'}} fetcher={documentFetcher} paperNumber={String(paper.paper_id)} onReference={handleReferenceJump} automatic={false}/></Suspense>}
+     {documentReady&&<div id="reader" ref={readerRef}><Suspense fallback={<p role="status">{t('正在加载正文…')}</p>}><DocumentReader resource={{href:base+'/document'}} fetcher={documentFetcher} paperNumber={String(paper.paper_id)} onReady={scrollToReader} onReference={handleReferenceJump} automatic={false}/></Suspense></div>}
      <PaperReferences number={String(paper.paper_id)} fetcher={api} basePath={base+'/references'} jump={referenceJump}/>
     </section>
     <aside className={'publication-sidebar'+(!layout.infoOpen?' is-collapsed':'')}>

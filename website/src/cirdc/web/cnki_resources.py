@@ -1,12 +1,16 @@
 """SELECT-only local bundle provider. No acquisition or conversion dependencies."""
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import re
+import secrets
 import stat
 import time
+import unicodedata
+import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
@@ -15,10 +19,11 @@ from lxml import etree
 from lxml import html as markup
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from .pdf_files import pdf_file_stat
+from .settings import state_dir
 
 VERSION = re.compile(r"[a-f0-9]{32}\Z")
 ASSET = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}\.(?:png|jpg|jpeg|webp)\Z", re.IGNORECASE)
@@ -26,6 +31,17 @@ BASE_HEADERS = {"X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-or
                 "X-Frame-Options": "SAMEORIGIN", "Cache-Control": "private, no-store",
                 "Content-Security-Policy": "default-src 'none'; img-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"}
 IMMUTABLE = "private, max-age=31536000, immutable"
+ARCHIVE_PATH = "/api/resources/cnki/archives"
+ARCHIVE_TTL_SECONDS = 3600
+ARCHIVE_BODY_LIMIT = 65536
+ARCHIVE_LIMIT = 64
+ARCHIVES_PER_PEER = 8
+ARCHIVE_ITEM_LIMIT = 100
+ARCHIVE_TOKEN = re.compile(r"[0-9a-f]{32}")
+ARCHIVE_FILE = re.compile(r"([0-9a-f]{32})\.zip|\.prepare-([0-9a-f]{32})\.zip\.part")
+UNSAFE_FILENAME = re.compile(r'[/\\:*?"<>|\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]')
+DEVICE_FILENAME = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", re.IGNORECASE)
+PDF_CHUNK_SIZE = 1024 * 1024
 
 
 class ResourceError(RuntimeError):
@@ -144,10 +160,11 @@ class LocalBundleProvider:
         try:
             checked = pdf_file_stat(self.root / path, signature=True)
             actual = os.fstat(stream.fileno())
-            if (actual.st_dev, actual.st_ino, actual.st_mtime_ns, actual.st_size) != (checked.st_dev, checked.st_ino, checked.st_mtime_ns, checked.st_size):
+            identity = (actual.st_dev, actual.st_ino, actual.st_mtime_ns, actual.st_ctime_ns, actual.st_size)
+            if identity != (checked.st_dev, checked.st_ino, checked.st_mtime_ns, checked.st_ctime_ns, checked.st_size):
                 raise ResourceError("resource_changed", 409)
             expected = manifest.get("conversion", {}).get("sha256")
-            cache_key = (str(path), actual.st_ino, actual.st_mtime_ns, actual.st_size, expected)
+            cache_key = (str(path), identity, expected)
             if verify_hash and cache_key not in self._validated_pdfs:
                 digest = hashlib.sha256()
                 for chunk in iter(lambda: stream.read(1024**2), b""):
@@ -184,7 +201,11 @@ class LocalBundleProvider:
             except FileNotFoundError:
                 out["resources"]["pdf"]["state"] = "missing"
             else:
-                out["resources"]["pdf"].update(download_url=base + "/files/pdf?download=1", reader_url=base + "/pdf/reader")
+                out["resources"]["pdf"].update(
+                    download_url=base + "/files/pdf?download=1", reader_url=base + "/pdf/reader",
+                    resource_url=f"/api/resources/cnki/papers/{paper['paper_id']}/pdf",
+                    archive_prepare_url=ARCHIVE_PATH,
+                )
         if manifest.get("source_format") in {"CAJ", "C8", "HN-A", "HN-B", "KDH"}:
             source = manifest.get("source", {}).get("path", "")
             if not re.fullmatch(r"original/source\.(?:caj|nh|kdh)", source):
@@ -325,7 +346,248 @@ def _clean_body(value, paper_id, version, doc):
     return etree.tostring(root, method="html", encoding="unicode").encode("utf-8")
 
 
+def _archive_filename(value):
+    if not isinstance(value, str):
+        raise ResourceError("invalid_archive_filename", 422)
+    name = unicodedata.normalize("NFC", value)
+    try:
+        if (len(name) > 4 and name.lower().endswith(".pdf") and len(name.encode("utf-8")) <= 240
+                and name == name.strip() and not name.startswith(".") and not name[:-4].endswith((".", " "))
+                and not UNSAFE_FILENAME.search(name) and not DEVICE_FILENAME.match(name)):
+            return name
+    except UnicodeError:
+        pass
+    raise ResourceError("invalid_archive_filename", 422)
+
+
+def _archive_items(value):
+    invalid = "invalid_archive_request"
+    if not isinstance(value, dict) or value.keys() not in ({"items"}, {"paper_ids"}):
+        raise ResourceError(invalid, 422)
+    entries = next(iter(value.values()))
+    if not isinstance(entries, list) or not entries:
+        raise ResourceError(invalid, 422)
+    if len(entries) > ARCHIVE_ITEM_LIMIT:
+        raise ResourceError("too_many_archive_items", 422)
+    ids, names, items = set(), set(), []
+    for entry in entries:
+        if isinstance(entry, dict):
+            id_keys = entry.keys() & {"number", "paper_id"}
+            if len(id_keys) != 1 or entry.keys() - {"number", "paper_id", "filename"}:
+                raise ResourceError(invalid, 422)
+            number = entry[next(iter(id_keys))]
+        else:
+            number = entry
+        if type(number) not in (int, str):
+            raise ResourceError(invalid, 422)
+        raw_number = str(number)
+        clean_id = raw_number.removeprefix("cnki:")
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", clean_id) or clean_id in ids:
+            raise ResourceError(invalid, 422)
+        name = (_archive_filename(entry["filename"]) if isinstance(entry, dict) and "filename" in entry
+                else f"cnki-{clean_id}.pdf")
+        folded = name.casefold()
+        if folded in names:
+            raise ResourceError("duplicate_archive_filename", 422)
+        ids.add(clean_id)
+        names.add(folded)
+        items.append((raw_number, int(clean_id), name))
+    return items
+
+
+@contextmanager
+def _archive_lock(directory):
+    # The directory lock coordinates reservations and expiry across reader processes.
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _clean_archives(directory):
+    cutoff = time.time() - ARCHIVE_TTL_SECONDS
+    active = {}
+    for path in directory.iterdir():
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            continue
+        if info.st_mtime < cutoff:
+            path.unlink()
+            continue
+        match = ARCHIVE_FILE.fullmatch(path.name)
+        if match and stat.S_ISREG(info.st_mode):
+            active[match[1] or match[2]] = info
+    return active
+
+
+def _archive_pdf(provider, paper):
+    """Open a verified PDF positioned at byte zero, or return a per-paper skip code."""
+    cm = None
+    try:
+        cm, stream, info = provider.pdf(paper)
+        if stream.read(5) != b"%PDF-":
+            raise ValueError("invalid_pdf_signature")
+        stream.seek(0)
+        return cm, stream, info
+    except FileNotFoundError:
+        code = "file_missing"
+    except ResourceError as exc:
+        code = "file_missing" if exc.code == "pdf_not_found" else "file_unavailable"
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        code = "file_unavailable"
+    if cm is not None:
+        cm.__exit__(None, None, None)
+    return code
+
+
+def _check_archive_item(catalog, provider, paper_id):
+    try:
+        paper = catalog.resource_paper(paper_id)
+    except OverflowError:
+        # Local preview uses SQLite signed ids. Larger valid ids can exist in MySQL.
+        return "not_available"
+    if paper is None:
+        return "not_available"
+    try:
+        _, manifest = provider._bundle(paper)
+        if manifest is None or manifest.get("resources", {}).get("pdf", {}).get("state") != "ready":
+            return "not_available"
+    except (ResourceError, OSError, ValueError, TypeError, AttributeError, KeyError):
+        return "file_unavailable"
+    opened = _archive_pdf(provider, paper)
+    if isinstance(opened, str):
+        return opened
+    opened[0].__exit__(None, None, None)
+    return paper
+
+
+def _write_archive(path, catalog, provider, items):
+    ready, skipped, files = [], [], []
+    for number, paper_id, name in items:
+        paper = _check_archive_item(catalog, provider, paper_id)
+        if isinstance(paper, str):
+            skipped.append({"number": number, "code": paper})
+        else:
+            ready.append((number, paper, name))
+    if not ready:
+        return files, skipped
+    with path.open("r+b") as target, zipfile.ZipFile(target, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
+        for number, paper, name in ready:
+            opened = _archive_pdf(provider, paper)
+            if isinstance(opened, str):
+                skipped.append({"number": number, "code": opened})
+                continue
+            cm, stream, info = opened
+            try:
+                chunk = stream.read(PDF_CHUNK_SIZE)
+                if not chunk.startswith(b"%PDF-"):
+                    skipped.append({"number": number, "code": "file_unavailable"})
+                    continue
+                size = 0
+                with archive.open(name, "w", force_zip64=True) as output:
+                    while chunk:
+                        size += len(chunk)
+                        if size > info.st_size:
+                            raise ResourceError("archive_stale", 409)
+                        output.write(chunk)
+                        chunk = stream.read(PDF_CHUNK_SIZE)
+                after = os.fstat(stream.fileno())
+                if (size, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
+                        info.st_size, info.st_size, info.st_mtime_ns, info.st_ctime_ns):
+                    raise ResourceError("archive_stale", 409)
+                files.append({"number": number, "filename": name, "bytes": size})
+            finally:
+                cm.__exit__(None, None, None)
+        if files:
+            archive.writestr("_download_report.json", json.dumps({"files": files, "skipped": skipped}, ensure_ascii=False))
+    return files, skipped
+
+
+def _prepare_archive(catalog, provider, items, peer):
+    directory = state_dir() / "cnki-archives"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    token = secrets.token_hex(16)
+    temporary = directory / f".prepare-{token}.zip.part"
+    owner = directory / f".owner-{token}"
+    peer_key = hashlib.sha256(peer.encode()).hexdigest()
+    href = None
+    with _archive_lock(directory):
+        active = _clean_archives(directory)
+        if len(active) >= ARCHIVE_LIMIT:
+            raise ResourceError("too_many_archives", 429)
+        peers = sum(path.read_text() == peer_key for key in active
+                    if (path := directory / f".owner-{key}").is_file())
+        if peers >= ARCHIVES_PER_PEER:
+            raise ResourceError("too_many_archives", 429)
+        temporary.touch(mode=0o600, exist_ok=False)
+        try:
+            owner.write_text(peer_key)
+            owner.chmod(0o600)
+        except OSError:
+            temporary.unlink(missing_ok=True)
+            owner.unlink(missing_ok=True)
+            raise
+    try:
+        files, skipped = _write_archive(temporary, catalog, provider, items)
+        if files:
+            with _archive_lock(directory):
+                # Both files still belong to this reservation, including after TTL cleanup.
+                os.utime(owner)
+                os.utime(temporary)
+                os.replace(temporary, directory / f"{token}.zip")
+                href = f"{ARCHIVE_PATH}/{token}"
+    finally:
+        with _archive_lock(directory):
+            temporary.unlink(missing_ok=True)
+            if href is None:
+                owner.unlink(missing_ok=True)
+    return {"ready": len(files), "ready_count": len(files), "total_bytes": sum(f["bytes"] for f in files),
+            "download_href": href, "archive_url": href, "skipped": skipped}
+
+
+def _download_archive(token):
+    directory = state_dir() / "cnki-archives"
+    if directory.exists():
+        with _archive_lock(directory):
+            _clean_archives(directory)
+            if ARCHIVE_TOKEN.fullmatch(token):
+                path = directory / f"{token}.zip"
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    if stat.S_ISREG(info.st_mode) and info.st_mtime >= time.time() - ARCHIVE_TTL_SECONDS:
+                        return FileResponse(path, media_type="application/zip", filename=f"cirdc-cnki-{token[:8]}.zip",
+                                            headers=BASE_HEADERS, stat_result=info)
+    raise ResourceError("archive_expired", 404)
+
+
 def resource_routes(catalog, provider):
+    async def archive_endpoint(request):
+        try:
+            if request.method in ("GET", "HEAD"):
+                return await run_in_threadpool(_download_archive, request.path_params["token"])
+            raw = bytearray()
+            async for chunk in request.stream():
+                if len(raw) + len(chunk) > ARCHIVE_BODY_LIMIT:
+                    raise ResourceError("request_too_large", 413)
+                raw.extend(chunk)
+            try:
+                value = json.loads(raw)
+            except (ValueError, RecursionError) as exc:
+                raise ResourceError("invalid_archive_request", 422) from exc
+            items = _archive_items(value)
+            peer = request.client.host if request.client else "unknown"
+            result = await run_in_threadpool(_prepare_archive, catalog, provider, items, peer)
+            return JSONResponse(result, headers=BASE_HEADERS)
+        except ResourceError as exc:
+            return JSONResponse({"error": exc.code}, status_code=exc.status, headers=BASE_HEADERS)
+        except OSError:
+            return JSONResponse({"error": "cnki_resource_unavailable"}, status_code=503, headers=BASE_HEADERS)
+
     async def endpoint(request):
         cm = None
         try:
@@ -418,4 +680,8 @@ def resource_routes(catalog, provider):
 
     prefix = "/api/cnki/papers/{paper_id:int}"
     return [Route(prefix + suffix, endpoint, methods=["GET", "HEAD"]) for suffix in (
-        "/resources", "/document", "/body", "/assets/{asset_id}", "/files/pdf", "/pdf/reader")]
+        "/resources", "/document", "/body", "/assets/{asset_id}", "/files/pdf", "/pdf/reader")] + [
+        Route("/api/resources/cnki/papers/{paper_id:int}/pdf", endpoint, methods=["GET", "HEAD"]),
+        Route(ARCHIVE_PATH, archive_endpoint, methods=["POST"]),
+        Route(ARCHIVE_PATH + "/{token}", archive_endpoint, methods=["GET"]),
+    ]

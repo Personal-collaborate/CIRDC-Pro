@@ -7,6 +7,7 @@ import PaperSelectionToolbar from './PaperSelectionToolbar';
 import ScientificTitle from './ScientificTitle';
 import {resultSelection} from './resultSelection';
 import {forgetFavorites} from './favorites';
+import {configuredSources} from './unifiedSearch';
 const FavoriteArchiveDialog=lazy(()=>import('./FavoriteArchiveDialog'));
 
 export type FavoriteRow={number:string;id:number;source:'ieee'|'arxiv'|'cnki';paper_id:string;version:number;identifier:string;title:string;year:number|null;created:number;status:string;latest_version?:number};
@@ -41,7 +42,8 @@ export default function FavoritesPage(){
   catch(e){setError((e as Error).message);setBusy(false);}
  }
  const total=counts?counts.ieee+counts.arxiv+(counts.cnki||0):null,tooMany=chosen.length>ARCHIVE_LIMIT;
- const tabs:[Source,string,number|undefined][]=[['',t('全部'),total??undefined],['ieee','IEEE',counts?.ieee],['arxiv','arXiv',counts?.arxiv],...(counts?.cnki!==undefined?[['cnki',t('知网硕博'),counts.cnki] as [Source,string,number]]:[])];
+ const tabs:[Source,string,number|undefined][]=[['',t('全部'),total??undefined],['ieee','IEEE',counts?.ieee],['arxiv','arXiv',counts?.arxiv]];
+ if(counts?.cnki!==undefined||source==='cnki'||configuredSources().includes('cnki'))tabs.push(['cnki',t('知网硕博'),counts?.cnki]);
  return <><main id="main" className="workspace personal-page favorites-page">
   <header className="personal-heading"><span className="eyebrow">{t('FAVORITES')}</span><h1 ref={heading} tabIndex={-1}>{t('我的收藏')}</h1></header>
   <nav className="favorite-filters" aria-label={t('按来源筛选收藏')}>{tabs.map(([value,label,count])=><button type="button" key={value||'all'} aria-pressed={source===value} onClick={()=>filter(value)}>{label}{count!==undefined&&<span className="count-badge">{fmt(count)}</span>}</button>)}</nav>

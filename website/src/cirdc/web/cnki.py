@@ -378,8 +378,11 @@ class Catalog:
                            "AND major IS NOT NULL AND major<>'' GROUP BY major ORDER BY count DESC,major LIMIT 30")
             fulltext = query("SELECT COUNT(*) AS n FROM documents WHERE deleted=0 AND cnki_id IN (" +
                              ",".join("?" for _ in ready) + ")", ready)[0]["n"] if ready else 0
-        return {"scope": "metadata", "indexed": counts["total"], "doctoral": int(counts["doctoral"] or 0),
-                "master": int(counts["master"] or 0), "fulltext_ready": fulltext,
+        total_papers = int(counts["total"] or 0)
+        fulltext_count = int(fulltext or 0)
+        return {"scope": "metadata", "indexed": total_papers, "papers_total": total_papers,
+                "doctoral": int(counts["doctoral"] or 0), "master": int(counts["master"] or 0),
+                "fulltext_ready": fulltext_count, "fulltext_ready_total": fulltext_count,
                 "year_range": {"min": counts["min_year"] or 1999,
                                "max": counts["max_year"] or datetime.now(timezone.utc).year},
                 "institutions": institutions, "majors": majors}

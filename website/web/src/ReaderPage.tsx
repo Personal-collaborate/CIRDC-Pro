@@ -16,7 +16,7 @@ import BackToTop from './BackToTop';
 import SelectionCopy from './SelectionCopy';
 import PageSizeControl,{normalizePageSize,storedPageSize,pageSizePreference} from './PageSizeControl';
 import PaperSelectionToolbar from './PaperSelectionToolbar';
-import {OverviewCards} from './Overview';
+import {OverviewCards,type CnkiOverviewCount} from './Overview';
 import SearchInsights,{MatchReasons,PassageHits,Highlighted} from './SearchInsights';
 import PaperDetail,{readingHref} from './PaperDetail';
 import PaperSearchControls from './PaperSearchControls';
@@ -36,13 +36,18 @@ const BatchDownloadDialog=React.lazy(()=>import('./BatchDownloadDialog'));
 const CitationDialog=React.lazy(()=>import('./CitationDialog'));
 const sidebarQuery='(min-width:1024px)',restoreKey='cirdc.search.restore.v1';
 type ArxivRow={paper_id:string;arxiv_id:string;title:string;authors_raw:string;abstract:string;categories:string[];year:number;submitted_at?:string|null;position?:number;requested_version?:number};
-type CnkiRow=CnkiThesis&{title_en?:string;abstract?:string;clc_codes?:string[]};
+type CnkiRow=CnkiThesis&{title_en?:string;abstract?:string;clc_codes?:string[];pdf_stage?:string;resources?:{reading_ready?:boolean;resources?:{pdf?:{state?:string}}}};
 type Row={number:string;source:'ieee';paper:Paper}|{number:string;source:'arxiv';paper:ArxivRow}|{number:string;source:'cnki';paper:CnkiRow};
 type SourceInfo=Partial<Record<Source,SourceStatus>>;
 const draftKeys=['kind','year_from','year_to','abstract_state','keywords_state','category',...cnkiKeys] as const;
 const sourceLabel:Record<Source,string>={ieee:'IEEE',arxiv:'arXiv',cnki:'知网硕博'};
 function invalidYearRange(f:Pick<UnifiedFilters,'year_from'|'year_to'>){return !!f.year_from&&!!f.year_to&&Number(f.year_from)>Number(f.year_to);}
 function toRow(item:any):Row{return item.source==='cnki'?{number:paperKey('cnki',item.paper_id),source:'cnki',paper:{...item,paper_id:String(item.paper_id)}}:item.source==='arxiv'?{number:paperKey('arxiv',item.paper_id),source:'arxiv',paper:{...item,paper_id:String(item.paper_id)}}:{number:paperKey('ieee',item.number),source:'ieee',paper:item};}
+function cnkiPdfReady(paper:CnkiRow){return paper.pdf_stage==='ready'||paper.resources?.resources?.pdf?.state==='ready';}
+function batchSource(keys:string[]):Source{
+ const source=parsePaperKey(keys[0]||'').source;
+ return source&&keys.every(key=>parsePaperKey(key).source===source)?source:'ieee';
+}
 function favoriteTarget(row:Row):FavoriteTarget{return row.source==='cnki'?{source:'cnki',paperId:row.paper.paper_id}:row.source==='ieee'?{source:'ieee',paperId:String(row.paper.number)}:{source:'arxiv',paperId:row.paper.paper_id,version:row.paper.requested_version||'latest'};}
 
 export default function ReaderPage(){
@@ -71,6 +76,7 @@ function UnifiedSearchPage(){
  const [insight,setInsight]=useState<{query?:QueryInfo;fulltext?:FulltextStatus|null;exact:boolean}>({exact:true});
  const initial=useMemo(()=>{const f=filtersFromSearch(location.search,storedPageSize());f.limit=normalizePageSize(f.limit);f.venue_tags=selectedVenueFamilies(f.venue_tags).map(x=>x.key).join(',');return f;},[]);
  const [filters,setFilters]=useState<UnifiedFilters>(initial),[applied,setApplied]=useState<UnifiedFilters>(initial),[venueText,setVenueText]=useState(initial.venue),[venues,setVenues]=useState<Venue[]>([]),[index,setIndex]=useState<Index>(),[arxivIndexed,setArxivIndexed]=useState<number>();
+ const [cnkiOverview,setCnkiOverview]=useState<CnkiOverviewCount|null|undefined>(()=>configuredSources().includes('cnki')?null:undefined);
  const [cursor,setCursor]=useState<string|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState(''),[total,setTotal]=useState<number|null>(null),[rowInfo,setRowInfo]=useState<SourceInfo>(),[countInfo,setCountInfo]=useState<SourceInfo>(),[notes,setNotes]=useState<SourceNote[]>([]);
  const [detail,setDetail]=useState<string|null>(window.location.pathname.match(/^\/papers\/(\d+)/)?.[1]||null);
  const sources=selectedSources(applied.sources),draftSources=selectedSources(filters.sources),ieee=draftSources.includes('ieee'),arxiv=draftSources.includes('arxiv'),cnki=draftSources.includes('cnki'),both=draftSources.length>1;
@@ -117,9 +123,17 @@ function UnifiedSearchPage(){
    if(request===latestRequest.current)setBusy(false);
   }
  }
- // The arXiv count is read once so the unified header overview stays stable across source toggles.
- const arxivOverview=useRef(false);
- useEffect(()=>{if(detail||arxivOverview.current)return;arxivOverview.current=true;void api('/api/arxiv/overview').then(v=>setArxivIndexed(v.indexed)).catch(()=>{});},[detail]);
+ // Source counts stay stable across filter changes and load independently.
+ const sourceOverviews=useRef(false);
+ useEffect(()=>{
+  if(detail||sourceOverviews.current)return;
+  sourceOverviews.current=true;
+  void api('/api/arxiv/overview').then(v=>setArxivIndexed(v.indexed)).catch(()=>{});
+  if(configuredSources().includes('cnki'))void api('/api/cnki/overview').then(v=>{
+   const fulltext=v.fulltext_ready_total??v.fulltext_ready;
+   setCnkiOverview({papers_total:Number(v.papers_total??v.indexed??0),fulltext_ready_total:typeof fulltext==='number'?fulltext:undefined});
+  }).catch(()=>{});
+ },[detail]);
  async function overview(){try{const r=await api('/api/overview');setIndex(r.index);}catch(e){setError((e as Error).message);}}
  /** Returning from an arXiv detail page restores the list that opened it, when its query still matches. */
  function restore(f:UnifiedFilters){
@@ -175,7 +189,13 @@ function UnifiedSearchPage(){
   const match=/^\/api\/papers\/([^/]+)$/.exec(path);
   if(!match)return api(path,method,data);
   const {source,id}=parsePaperKey(decodeURIComponent(match[1]));
-  if(source==='cnki'){const {paper:p}=await api('/api/cnki/papers/'+id);return {paper:{number:id,record:cnkiCitationRecord(p),resources:resources&&p.resources?.resources?.pdf?.state==='ready'?[{id:'cnki:'+id,kind:'pdf',media_type:'application/pdf',href:'/api/cnki/papers/'+id+'/files/pdf',reader_href:'/api/cnki/papers/'+id+'/pdf/reader'}]:[]}};}
+  if(source==='cnki'){
+   const {paper:p}=await api('/api/cnki/papers/'+id);
+   return {paper:{number:id,record:cnkiCitationRecord(p),resources:resources&&cnkiPdfReady(p)?[{
+    id:'cnki:'+id,kind:'pdf',media_type:'application/pdf',href:'/api/resources/cnki/papers/'+id+'/pdf',
+    reader_href:'/api/cnki/papers/'+id+'/pdf/reader',archive_prepare_href:'/api/resources/cnki/archives',
+   }]:[]}};
+  }
   if(source!=='arxiv')return api('/api/papers/'+encodeURIComponent(id));
   const value=await api('/api/arxiv/papers/'+id),p=value.paper,v=versions.get(id)||Math.max(...p.versions.map((x:any)=>x.version));
   const paper:any={number:id,record:arxivCitationRecord(p,v),resources:[]};
@@ -222,7 +242,7 @@ function UnifiedSearchPage(){
  const selectedRows=rows.filter(row=>selectedKeys.has(row.number));
  const linkParams=new URLSearchParams(activeEntries(applied));
  return <><main id="main" className="workspace reader-workspace" data-copy-scope>
-  <div className="reader-hero"><div className="reader-hero-title"><h1 className="search-page-title" ref={browseTop} tabIndex={-1}>{title}</h1></div><OverviewCards overview={index?.overview} compact arxiv={arxivIndexed??null}/></div>
+  <div className="reader-hero"><div className="reader-hero-title"><h1 className="search-page-title" ref={browseTop} tabIndex={-1}>{title}</h1></div><OverviewCards overview={index?.overview} compact arxiv={arxivIndexed??null} cnki={cnkiOverview}/></div>
   <PaperSearchControls chronologicalLabel={chronological} defaultSort={effectiveSort({q:filters.q,sort:''})} value={{...filters,sort:effectiveSort(filters)}} fields={fields} busy={busy} invalid={invalidYearRange(filters)} placeholder={placeholder} scope={<SourcePicker value={filters.sources} disabled={busy&&!rows.length} onChange={changeSources}/>} onQuery={q=>update('q',q)} onOption={updateSearchOption} onSubmit={submit}/>
 
   <div className="reader-layout">
@@ -285,9 +305,13 @@ function UnifiedSearchPage(){
        <a className="paper-title" data-copy-content="title" href={'/cnki/papers/'+p.paper_id+'?'+linkParams} onClick={remember}><ScientificTitle value={p.title}/></a>
        {p.title_en&&<p className="cnki-title-en">{p.title_en}</p>}
        <p className="authors">{p.author||t('未知作者')}{(p.advisors||[]).map(name=><span key={name}> · {t('导师')}：<a href={cnkiAdvisorHref(p.institution||'',name)}>{name}</a></span>)}</p>
-       <div className="paper-source"><SourceBadge source="cnki"/><span className="cnki-degree-badge">{t(p.degree==='doctoral'?'博士':p.degree==='master'?'硕士':'学位论文')}</span><span className="paper-year">{p.year||'—'}</span><p className="publication">{[p.institution,p.major].filter(Boolean).join(' · ')}</p>{p.has_fulltext&&<span className="cnki-degree-badge">{t('全文可用')}</span>}</div>
+       <div className="paper-source"><SourceBadge source="cnki"/><span className="cnki-degree-badge">{t(p.degree==='doctoral'?'博士':p.degree==='master'?'硕士':'学位论文')}</span><span className="paper-year">{p.year||'—'}</span><p className="publication">{[p.institution,p.major].filter(Boolean).join(' · ')}</p></div>
        <AbstractPreview number={p.paper_id} preview={p.abstract||''} fetcher={async()=>({paper:{record:{abstract:p.abstract}}})}/>
-       <div className="paper-meta"><button type="button" className="citation-trigger" aria-label={t('获取引用格式：')+p.title} onClick={()=>setCitationKeys([row.number])}><Icon name="quote"/>{t('引用')}</button><FavoriteButton target={favoriteTarget(row)} title={p.title}/><code className="paper-number">{p.cnki_id}</code></div>
+       <div className="paper-meta"><button type="button" className="citation-trigger" aria-label={t('获取引用格式：')+p.title} onClick={()=>setCitationKeys([row.number])}><Icon name="quote"/>{t('引用')}</button><FavoriteButton target={favoriteTarget(row)} title={p.title}/>
+        {(p.has_document||p.resources?.reading_ready||p.has_fulltext)&&<a className="button resource-shortcut" href={'/cnki/papers/'+p.paper_id+'#reader'} onClick={remember}><Icon name="file"/>{t('阅读全文')}</a>}
+        {cnkiPdfReady(p)&&<a className="button resource-shortcut" href={'/api/cnki/papers/'+p.paper_id+'/pdf/reader'} target="_blank" rel="noopener noreferrer"><Icon name="file"/>{t('PDF ↗')}</a>}
+        <code className="paper-number">{p.cnki_id}</code>
+       </div>
       </div>
      </article>;}
      const p=row.paper,href=new URLSearchParams(linkParams);if(p.requested_version)href.set('v',String(p.requested_version));
@@ -305,7 +329,7 @@ function UnifiedSearchPage(){
    </section>
   </div>
  </main><SelectionCopy/><BackToTop target={browseTop}/>
- {citationKeys.length>0&&<React.Suspense fallback={<p className="hint" role="status">{t('正在生成引用…')}</p>}><CitationDialog numbers={citationKeys} fetcher={citationFetcher} filenamePrefix={citationKeys.every(key=>parsePaperKey(key).source==='arxiv')?'arxiv':'ieee'} onClose={()=>setCitationKeys([])}/></React.Suspense>}
- {downloadKeys&&<React.Suspense fallback={<p className="hint" role="status">{t('正在读取下载信息…')}</p>}><BatchDownloadDialog selected={rows.filter(row=>downloadKeys.includes(row.number)).map(row=>({number:row.number,title:row.paper.title,year:row.paper.year??undefined}))} fetcher={downloadFetcher} source={downloadKeys.every(key=>parsePaperKey(key).source==='arxiv')?'arxiv':'ieee'} onClose={()=>setDownloadKeys(null)}/></React.Suspense>}
+ {citationKeys.length>0&&<React.Suspense fallback={<p className="hint" role="status">{t('正在生成引用…')}</p>}><CitationDialog numbers={citationKeys} fetcher={citationFetcher} filenamePrefix={batchSource(citationKeys)} onClose={()=>setCitationKeys([])}/></React.Suspense>}
+ {downloadKeys&&<React.Suspense fallback={<p className="hint" role="status">{t('正在读取下载信息…')}</p>}><BatchDownloadDialog selected={rows.filter(row=>downloadKeys.includes(row.number)).map(row=>({number:row.number,title:row.paper.title,year:row.paper.year??undefined}))} fetcher={downloadFetcher} source={batchSource(downloadKeys)} onClose={()=>setDownloadKeys(null)}/></React.Suspense>}
  </>;
 }

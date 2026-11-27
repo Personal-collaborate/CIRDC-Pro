@@ -1,6 +1,7 @@
 """Self-registration, synced preferences, favorites and favorite archives."""
 import hashlib
 import io
+import json
 import sqlite3
 import time
 import zipfile
@@ -18,6 +19,8 @@ from cirdc.web.auth import Accounts
 from cirdc.web.personal import ARCHIVE_SECONDS, Directory
 from cirdc.web.settings import connect
 from test_web import website as website  # noqa: F401 - shared fixture
+from test_cnki_reader import cnki_catalog as cnki_catalog  # noqa: PLC0414
+from test_cnki_resources_web import reading as reading  # noqa: PLC0414
 
 ORIGIN = 'http://testserver'
 
@@ -218,6 +221,43 @@ def test_unreadable_favorites_are_kept_with_their_status(site):
 def favorites(client, headers, entries):
     state = client.post('/api/me/favorites', json={'items': entries}, headers=headers).json()['items']
     return list(state.values())
+
+
+def test_cnki_archives_obey_reader_guard_and_package_favorites(website, reading, tmp_path, monkeypatch):
+    catalog, _, bundle, _ = reading
+    profile = tmp_path / 'reader.json'
+    profile.write_text(json.dumps(catalog.config))
+    monkeypatch.setenv('CIRDC_CNKI_READER_CONFIG', str(profile))
+    app = create_app(website, resource_providers=Provider(), reader_auth='public')
+    endpoint = '/api/resources/cnki/archives'
+    same_origin = {'Origin': ORIGIN}
+    with TestClient(app) as client:
+        assert client.post(endpoint, json={'paper_ids': [1]}).status_code == 403
+        assert client.post('/api/resources/cnki/papers/1/pdf', headers=same_origin).status_code == 405
+        data = b'{"paper_ids":[1]}'
+        limit = 65536
+        assert client.post(endpoint, content=data.ljust(limit + 1), headers=same_origin).status_code == 413
+        assert client.post(endpoint, content=iter([data, b' ' * limit]), headers=same_origin).status_code == 413
+        anonymous = client.post(endpoint, content=data.ljust(limit), headers=same_origin)
+        assert anonymous.status_code == 200 and anonymous.json()['ready'] == 1
+        assert client.get(anonymous.json()['download_href']).status_code == 200
+        _, headers = register(client, 'thesis-reader')
+        assert client.post(endpoint, json={'paper_ids': [1]}, headers=same_origin).json()['error'] == 'csrf_rejected'
+        ids = favorites(client, headers, [{'source': 'cnki', 'paper_id': '1'}, {'source': 'cnki', 'paper_id': '2'}])
+        listed = client.get('/api/me/favorites?source=cnki').json()
+        assert listed['counts']['cnki'] == 2
+        assert all(item['source'] == 'cnki' for item in listed['items'])
+        prepared = client.post('/api/me/archives', json={'ids': ids, 'filenames': {str(ids[0]): '学位论文.pdf'}},
+                               headers=headers)
+        assert prepared.status_code == 201
+        result = prepared.json()
+        assert result['files'] == [{'id': ids[0], 'filename': '学位论文.pdf'}]
+        assert result['skipped'] == [{'id': ids[1], 'reason': 'missing'}]
+        downloaded = client.get(result['archive']['href'])
+        assert downloaded.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(downloaded.content)) as archive:
+            assert archive.namelist() == ['学位论文.pdf']
+            assert archive.read('学位论文.pdf') == (bundle / 'original/paper.pdf').read_bytes()
 
 
 def test_archive_combines_sources_and_versions_with_exact_bytes_and_explicit_skips(site):

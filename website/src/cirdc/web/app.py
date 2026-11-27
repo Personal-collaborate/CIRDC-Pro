@@ -62,7 +62,7 @@ class SiteDirectory:
 
     def pdf_route(self, source, paper_id, version):
         if source == 'cnki':
-            return f'/api/cnki/papers/{paper_id}/files/pdf' if self.cnki_catalog else None
+            return f'/api/resources/cnki/papers/{paper_id}/pdf' if self.cnki_catalog else None
         if source == 'arxiv':
             return f'/api/arxiv/papers/{paper_id}/versions/{version}/files/pdf' if self.catalog else None
         item = {'number': paper_id}
@@ -121,6 +121,8 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
             if (interface == 'reader' and request.method == 'POST' and maintenance_enabled(config)
                     and re.fullmatch(r'/api/papers/[0-9]{1,64}/metadata/ensure', path)):
                 policy = {**policy, 'write': True, 'body_limit': 1024}
+            if interface == 'reader' and request.method == 'POST' and path == '/api/resources/cnki/archives':
+                policy = {**policy, 'write': True, 'body_limit': 65536}
             machine = policy.get('machine', False)
             if interface == 'reader' and re.fullmatch(r'/api/author-profiles/ieee/[0-9]{1,64}/ensure', path):
                 policy = {**policy, 'write': True}

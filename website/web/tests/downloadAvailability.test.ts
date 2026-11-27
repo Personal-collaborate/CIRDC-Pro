@@ -1,9 +1,32 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {readPdfHead,checkDownloads,downloadGroups,safeResourceHref,type FileCheck} from '../src/downloadAvailability.ts';
+import {downloadFilenames} from '../src/downloadNames.ts';
 import {loadPapers,type LoadedPaper} from '../src/paperBatch.ts';
 const resource=(number:string)=>({id:number,href:'/api/resources/local/'+number,media_type:'application/pdf',archive_prepare_href:'/api/resources/local/archives'});
 const item=(number:string):LoadedPaper=>({number,paper:{number,record:{articleTitle:'A paper'},resources:[resource(number)]}});
+
+test('mixed IEEE, arXiv and CNKI selections verify PDF aliases and keep archive groups separate',async()=>{
+ const sources=['ieee','arxiv','cnki'] as const;
+ const endpoints=['/api/resources/local/archives','/api/resources/arxiv/versions/2/archives','/api/resources/cnki/archives'];
+ const paths=['/api/resources/local/18','/api/resources/arxiv/papers/18/versions/2/pdf','/api/resources/cnki/papers/18/pdf'];
+ const items=sources.map((source,index)=>{
+  const loaded=item(source+':18');
+  loaded.paper.resources=[{...resource(loaded.number),href:paths[index],archive_prepare_href:endpoints[index]}];
+  return loaded;
+ });
+ const checked:string[]=[];
+ const checks=await checkDownloads(items,async path=>{
+  checked.push(path);
+  return {status:200,headers:new Headers({'content-type':'application/pdf','content-length':'20'})};
+ });
+ const names=downloadFilenames('{title}',items.map(({number})=>({number,title:'Same title'})));
+ const groups=downloadGroups(names,checks);
+ assert.deepEqual(checked.sort(),[...paths].sort());
+ assert.deepEqual(groups.map(group=>group.endpoint),endpoints);
+ assert.deepEqual(groups.map(group=>group.items),names.map(name=>[name]));
+ assert.equal(safeResourceHref('/api/resources/cnki/archives/'+'a'.repeat(32)),'/api/resources/cnki/archives/'+'a'.repeat(32));
+});
 const head=(status:number,type='application/pdf',length='500')=>({status,headers:new Headers({'content-type':type,'content-length':length})});
 test('preview requires real nonempty PDF HEAD, not metadata flags or a generic document link',async()=>{
  const inputs=Array.from({length:11},(_,i)=>item(String(i+1)));inputs[7].paper.resources=[{...resource('8'),kind:'document'}];inputs[8].paper.resources=[];inputs[9].paper.resources=[{...resource('10'),href:'https://outside/file'}];
