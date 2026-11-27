@@ -200,7 +200,7 @@ class ChromePage:
         self.downloads = []
         self.waiting_for_export = False
         page.on('response', self._response)
-        page.on('download', self.downloads.append)
+        page.on('download', lambda download: self.downloads.append(download))
 
     @property
     def url(self):

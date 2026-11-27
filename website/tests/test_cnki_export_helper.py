@@ -189,6 +189,36 @@ def test_cdp_defaults_to_loopback_and_output_names_use_verified_ranges():
         helper._batch_filename(SHARD, '1-35', '35', 'challenge.html')
 
 
+def test_chrome_download_callback_saves_confirmed_batch_once(tmp_path, monkeypatch):
+    class Download:
+        suggested_filename = 'export.txt'
+
+        def save_as(self, path):
+            Path(path).write_bytes(b'fixture export')
+
+    class BrowserPage:
+        def __init__(self):
+            self.events = {}
+
+        def on(self, event, callback):
+            # Browser adapters attach callback metadata to Python callables.
+            getattr(callback, '__func__', callback).hook = event
+            self.events[event] = callback
+
+        def wait_for_timeout(self, timeout):
+            self.events['download'](Download())
+
+    replies = iter(['1-35', '35', '1-35', '35'])
+    adapter = helper.ChromePage(BrowserPage(), tmp_path, out=io.StringIO(), input_fn=lambda: next(replies))
+    monkeypatch.setattr(adapter, '_require_clean_page', lambda: None)
+    name = adapter.export_batch(SHARD)
+    assert name == 'CDFD_TN43_2025_1-35_of_35.txt'
+    with pytest.raises(FileExistsError):
+        adapter.export_batch(SHARD)
+    assert list(tmp_path.iterdir()) == [tmp_path / name]
+    assert (tmp_path / name).read_bytes() == b'fixture export'
+
+
 def test_helper_has_no_automated_verification_or_private_deployment_literals():
     source = SCRIPT.read_text(encoding='utf-8')
     forbidden = ('drag_to', 'mouse.move', 'mouse.down', 'mouse.up', 'tesseract', 'stealth', '2captcha',

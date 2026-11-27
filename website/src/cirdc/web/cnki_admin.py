@@ -456,7 +456,10 @@ def _append_chunk(part, state, directory, fd, limit, filename, lane, upload_id, 
         os.fsync(stream.fileno())
         if index == total - 1:
             stream.seek(0)
-            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+            checksum = hashlib.sha256()
+            while block := stream.read(1024 * 1024):
+                checksum.update(block)
+            digest = checksum.hexdigest()
     if index < total - 1:
         _write_state(state, dict(identity, next_chunk=index + 1, bytes_written=written))
         return {'status': 'chunk_received', 'upload_id': upload_id, 'chunk_index': index,
