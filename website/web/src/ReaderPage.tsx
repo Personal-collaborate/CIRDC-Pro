@@ -232,7 +232,7 @@ function UnifiedSearchPage(){
      <div className="filter-panel">
       {ieee&&<section key="ieee" className={'filter-source-group'+(both?' is-grouped':'')} aria-label={both?t('IEEE 筛选'):undefined}>
        {both&&<h2 className="filter-source-heading"><SourceBadge source="ieee"/>{t('刊会与类型')}</h2>}
-       <VenueFamilyFilter value={filters.venue_tags} defaultOpen={!both||!!filters.venue_tags} onChange={value=>applySearch({...filters,venue_tags:value})}/>
+       <VenueFamilyFilter value={filters.venue_tags} onChange={value=>applySearch({...filters,venue_tags:value})}/>
        {!both&&<h2 className="filter-heading">{t('更多条件')}</h2>}
        <fieldset className="segmented-field" form={formId}><legend>{t('出版物类型')}</legend><div className="segmented">{[['',t('全部类型')],['Journals',t('期刊')],['Conferences',t('会议')]].map(([v,l])=><label key={v||'all'}><input type="radio" form={formId} name="kind" value={v} checked={filters.kind===v} onChange={()=>{update('kind',v);setVenueText('');update('venue','');}}/><span>{l}</span></label>)}</div></fieldset>
        <label>{t('期刊 / 会议系列')}<input form={formId} list="venues" value={venueText} onFocus={()=>void ensureVenues()} onChange={e=>{setVenueText(e.target.value);void ensureVenues();}} placeholder={t('输入名称或编号')}/><datalist id="venues">{choices.map(v=><option key={v.kind+v.number} value={v.number+' · '+v.title}/>)}</datalist>{venuesFailed&&<span className="hint" role="status">{t('刊会列表暂不可用，可输入刊会编号。')}</span>}</label>
