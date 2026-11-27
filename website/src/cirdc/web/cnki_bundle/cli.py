@@ -126,7 +126,7 @@ def main(argv=None):
                 raise ValueError("paper_id_mismatch")
             paper = dict(paper, paper_id=args.paper_id)
         result = build_bundle(args.source, root, paper, converter_config=converter,
-                              mineru_output=args.mineru_output,
+                              mineru_output=args.mineru_output, fulltext_sqlite_path=config.get("fulltext_sqlite_path"),
                               mineru_config=None if args.no_mineru or args.mineru_output else config.get("mineru"))
         print(json.dumps(result, ensure_ascii=False))
         return 0

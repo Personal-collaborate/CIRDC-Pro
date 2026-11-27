@@ -51,7 +51,7 @@ test('configured CNKI joins defaults, legacy links and source-specific filters',
  assert.equal(initial.sources,'ieee,arxiv,cnki');
  const legacy=filtersFromSearch('?source=cnki&advisor=王老师&institution=示例大学','25',[...available]);
  assert.equal(legacy.sources,'cnki');
- assert.deepEqual(fieldsFor(['cnki']),['all','title','authors','keywords','abstract','advisor','institution','major','clc']);
+ assert.deepEqual(fieldsFor(['cnki']),['all','title','authors','keywords','abstract','body','advisor','institution','major','clc']);
  const params=requestParams({...legacy,has_fulltext:'1',degree:'doctoral',category:'cs.AR',venue:'4'},()=>[]);
  assert.equal(params.get('advisor'),'王老师');assert.equal(params.get('has_fulltext'),'1');
  assert.equal(params.has('category'),false);assert.equal(params.has('venue'),false);
@@ -60,4 +60,6 @@ test('configured CNKI joins defaults, legacy links and source-specific filters',
  assert.deepEqual(parsePaperKey('cnki:12'),{source:'cnki',id:'12'});
  assert.notEqual(paperKey('cnki',12),paperKey('ieee',12));
  assert.equal(fieldOnlySource('keywords',['ieee','arxiv','cnki']),null);
+ assert.equal(fieldOnlySource('body',['ieee','arxiv','cnki']),null);
+ assert.equal(fieldOnlySource('body',['arxiv','cnki']),'cnki');
 });

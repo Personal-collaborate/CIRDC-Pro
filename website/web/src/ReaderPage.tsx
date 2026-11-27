@@ -17,7 +17,7 @@ import SelectionCopy from './SelectionCopy';
 import PageSizeControl,{normalizePageSize,storedPageSize,pageSizePreference} from './PageSizeControl';
 import PaperSelectionToolbar from './PaperSelectionToolbar';
 import {OverviewCards,type CnkiOverviewCount} from './Overview';
-import SearchInsights,{MatchReasons,PassageHits,Highlighted} from './SearchInsights';
+import SearchInsights,{MatchReasons,PassageHits as IeeePassageHits,Highlighted} from './SearchInsights';
 import PaperDetail,{readingHref} from './PaperDetail';
 import PaperSearchControls from './PaperSearchControls';
 import {AuthorLinks,AuthorSearch} from './AuthorSearch';
@@ -30,13 +30,45 @@ import {decodeTexAccents} from './texAccents';
 import {arxivDate} from './arxivDate';
 import {resultSelection} from './resultSelection';
 import {activeEntries,configuredSources,cnkiKeys,effectiveSort,fieldOnlySource,fieldsFor,filtersFromSearch,blankFilters,paperKey,parsePaperKey,requestParams,searchHref,selectedSources,toggleSource,unavailableSources,type Source,type SourceNote,type SourceStatus,type UnifiedFilters} from './unifiedSearch';
-import type {FulltextStatus,Index,Paper,QueryInfo,Venue} from './types';
+import type {FulltextStatus,Index,Paper,Passage,QueryInfo,Venue} from './types';
 import './arxiv.css';
 const BatchDownloadDialog=React.lazy(()=>import('./BatchDownloadDialog'));
 const CitationDialog=React.lazy(()=>import('./CitationDialog'));
 const sidebarQuery='(min-width:1024px)',restoreKey='cirdc.search.restore.v1';
 type ArxivRow={paper_id:string;arxiv_id:string;title:string;authors_raw:string;abstract:string;categories:string[];year:number;submitted_at?:string|null;position?:number;requested_version?:number};
-type CnkiRow=CnkiThesis&{title_en?:string;abstract?:string;clc_codes?:string[];pdf_stage?:string;resources?:{reading_ready?:boolean;resources?:{pdf?:{state?:string}}}};
+type CnkiRow=CnkiThesis&{title_en?:string;abstract?:string;clc_codes?:string[];pdf_stage?:string;resources?:{reading_ready?:boolean;resources?:{pdf?:{state?:string}}};passages?:Passage[];passage_total?:number;match_count?:number};
+// IEEE's passage component owns IEEE URLs. CNKI links must also work when opened in a new tab.
+function PassageHits({paper,query,terms,remember}:{paper:CnkiRow;query:string;terms:string;remember:()=>void}){
+ const [page,setPage]=useState<{items:Passage[];next:number|null}|null>(null);
+ const [busy,setBusy]=useState(false),[error,setError]=useState('');
+ const items=page?.items??paper.passages??[],total=paper.passage_total??paper.match_count??items.length;
+ const params=new URLSearchParams({q:query,...(terms==='exact'?{terms}:{})});
+ const path='/cnki/papers/'+paper.paper_id;
+ async function load(){
+  setBusy(true);setError('');
+  try{
+   const offset=page?.next??0;
+   const response=await api('/api'+path+'/passages?'+new URLSearchParams([...params,['offset',String(offset)],['limit','50']]));
+   setPage({items:offset?[...items,...response.items]:response.items,next:response.next_offset});
+  }catch(e){setError((e as Error).message);}finally{setBusy(false);}
+ }
+ return <div className="passage-hits"><ol>{items.map(hit=>{
+  const link=new URLSearchParams(params);
+  link.set('passage',String(hit.ordinal));link.set('v',hit.version);
+  const href=path+'?'+link+'#'+encodeURIComponent(hit.section_id||'reader');
+  // The API reports Unicode character offsets. JS slices use UTF-16 code units.
+  const chars=Array.from(hit.excerpt.text);
+  const highlights=hit.excerpt.highlights.map(range=>range.map(n=>chars.slice(0,n).join('').length) as [number,number]);
+  return <li key={hit.ordinal} className={'passage-hit match-'+hit.match}>
+   <div className="passage-hit-meta"><span className="passage-section">{hit.section||t('正文')}</span><span className="passage-match">{t('词项')}</span></div>
+   <p className="passage-text"><Highlighted value={{text:hit.excerpt.text,highlights}}/></p>
+   <a className="passage-open" href={href} onClick={remember}><Icon name="book"/>{t('在正文中定位')}</a>
+  </li>;
+ })}</ol>
+ {error&&<p className="error" role="alert">{t(error)}</p>}
+ {(page?page.next!==null:total>items.length)&&<button type="button" className="text-button" disabled={busy} onClick={()=>void load()}>{busy?t('加载中…'):page?t('加载更多命中'):t('查看本文全部 {n} 处命中',{n:fmt(total)})}</button>}
+ </div>;
+}
 type Row={number:string;source:'ieee';paper:Paper}|{number:string;source:'arxiv';paper:ArxivRow}|{number:string;source:'cnki';paper:CnkiRow};
 type SourceInfo=Partial<Record<Source,SourceStatus>>;
 const draftKeys=['kind','year_from','year_to','abstract_state','keywords_state','category',...cnkiKeys] as const;
@@ -114,7 +146,7 @@ function UnifiedSearchPage(){
    const r=await api('/api/search/unified?'+params);
    if(request!==latestRequest.current)return;
    dispatchResults({type:more?'append':'replace',rows:r.items.map(toRow)});
-   setInsight(old=>({query:r.query,fulltext:r.fulltext,exact:more?old.exact:true}));
+   setInsight(old=>more?old:{query:r.query,fulltext:r.fulltext,exact:true});
    setCursor(r.next_cursor);setRowInfo(r.sources||{});setNotes(r.source_notes||[]);
    if(!more)queueCount(f,request);
   }catch(e){
@@ -295,7 +327,7 @@ function UnifiedSearchPage(){
        <AuthorLinks references={p.author_refs} fallback={p.authors}/>
        <div className="paper-source"><SourceBadge source="ieee"/>{p.position&&<span className="paper-position">#{p.position}</span>}<span className="paper-year">{p.year||'—'}</span>{p.kind&&<span className="paper-kind">{contentTypeLabel(p.kind)}</span>}<div className="publication-line"><VenueTags paper={p}/><p className="publication">{p.publication}</p></div></div>
        {topView&&<MatchReasons paper={p}/>}
-       {applied.field==='body'?<PassageHits paper={p} query={applied.q} terms={applied.terms} onOpen={open}/>:p.excerpt?<p className="match-excerpt"><span>{t(p.excerpt.field==='keywords'?'关键词':'摘要')}</span><Highlighted value={p.excerpt}/></p>:p.snippet&&<AbstractPreview number={p.number} preview={p.snippet} fetcher={api}/>}
+       {applied.field==='body'?<IeeePassageHits paper={p} query={applied.q} terms={applied.terms} onOpen={open}/>:p.excerpt?<p className="match-excerpt"><span>{t(p.excerpt.field==='keywords'?'关键词':'摘要')}</span><Highlighted value={p.excerpt}/></p>:p.snippet&&<AbstractPreview number={p.number} preview={p.snippet} fetcher={api}/>}
        <div className="paper-meta"><button type="button" className="citation-trigger" aria-label={t('获取引用格式：')+(p.title||p.number)} onClick={()=>setCitationKeys([row.number])}><Icon name="quote"/>{t('引用')}</button><FavoriteButton target={favoriteTarget(row)} title={p.title||p.number}/>{p.resources?.[0]&&readingHref(p.resources[0])&&<a className="button resource-shortcut" href={readingHref(p.resources[0])} target="_blank" rel="noopener noreferrer"><Icon name="file"/>{localizedText(p.resources[0].label_i18n,p.resources[0].label)}<Icon name="external" className="icon-trailing"/></a>}<code className="paper-number" title={t('论文编号')}>{p.number}</code></div>
       </div>
      </article>;}
@@ -306,7 +338,7 @@ function UnifiedSearchPage(){
        {p.title_en&&<p className="cnki-title-en">{p.title_en}</p>}
        <p className="authors">{p.author||t('未知作者')}{(p.advisors||[]).map(name=><span key={name}> · {t('导师')}：<a href={cnkiAdvisorHref(p.institution||'',name)}>{name}</a></span>)}</p>
        <div className="paper-source"><SourceBadge source="cnki"/><span className="cnki-degree-badge">{t(p.degree==='doctoral'?'博士':p.degree==='master'?'硕士':'学位论文')}</span><span className="paper-year">{p.year||'—'}</span><p className="publication">{[p.institution,p.major].filter(Boolean).join(' · ')}</p></div>
-       <AbstractPreview number={p.paper_id} preview={p.abstract||''} fetcher={async()=>({paper:{record:{abstract:p.abstract}}})}/>
+       {applied.field==='body'&&p.passages?.length?<PassageHits key={applied.q+'|'+applied.terms} paper={p} query={applied.q} terms={applied.terms} remember={remember}/>:<AbstractPreview number={p.paper_id} preview={p.abstract||''} fetcher={async()=>({paper:{record:{abstract:p.abstract}}})}/>}
        <div className="paper-meta"><button type="button" className="citation-trigger" aria-label={t('获取引用格式：')+p.title} onClick={()=>setCitationKeys([row.number])}><Icon name="quote"/>{t('引用')}</button><FavoriteButton target={favoriteTarget(row)} title={p.title}/>
         {(p.has_document||p.resources?.reading_ready||p.has_fulltext)&&<a className="button resource-shortcut" href={'/cnki/papers/'+p.paper_id+'#reader'} onClick={remember}><Icon name="file"/>{t('阅读全文')}</a>}
         {cnkiPdfReady(p)&&<a className="button resource-shortcut" href={'/api/cnki/papers/'+p.paper_id+'/pdf/reader'} target="_blank" rel="noopener noreferrer"><Icon name="file"/>{t('PDF ↗')}</a>}

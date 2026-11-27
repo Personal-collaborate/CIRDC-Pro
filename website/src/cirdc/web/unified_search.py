@@ -22,7 +22,7 @@ VALID_TOTALS = ('', 'include', 'defer', 'only')
 VALID_TOP_K = {10, 20, 50, 100}
 IEEE_FILTER_KEYS = ('venue', 'venue_any', 'venue_tags', 'kind', 'publication', 'author_id', 'author_source',
                     'author_unidentified', 'abstract_state', 'keywords_state')
-CNKI_FIELDS = {'all', 'title', 'authors', 'abstract', 'keywords', 'advisor', 'institution', 'major', 'clc'}
+CNKI_FIELDS = {'all', 'title', 'authors', 'abstract', 'keywords', 'body', 'advisor', 'institution', 'major', 'clc'}
 CNKI_FILTER_KEYS = ('degree', 'institution', 'advisor', 'major', 'clc', 'has_fulltext')
 RRF_K = 60
 
@@ -332,7 +332,7 @@ def unified_search(
         raise ValueError('invalid_year_range')
 
     category = str(params.get('category') or '').strip()
-    english_query = _english_concepts(query) if 'cnki' in selected and field in {'all', 'title', 'abstract', 'keywords'} and terms != 'exact' else query
+    english_query = _english_concepts(query) if 'cnki' in selected and field in {'all', 'title', 'abstract', 'keywords', 'body'} and terms != 'exact' else query
     fingerprint = _fingerprint(params, selected, field, sort, normalized_view, top_k)
 
     cursor_state: dict[str, Any] = {
@@ -559,6 +559,14 @@ def unified_search(
 
     explanation = (ieee_window or {}).get('query') or (arxiv_window or {}).get('query') or (cnki_window or {}).get('query')
     fulltext = (ieee_window or {}).get('fulltext')
+    cnki_ft = (cnki_window or {}).get('fulltext')
+    if field == 'body' and cnki_ft is not None:
+        if fulltext is None:
+            fulltext = cnki_ft
+        else:
+            enabled = bool(fulltext.get('enabled') or cnki_ft.get('enabled'))
+            fulltext = {**cnki_ft, **fulltext, 'enabled': enabled, 'phase': 'ready' if enabled else 'missing',
+                        'documents': int(fulltext.get('documents') or 0) + int(cnki_ft.get('documents') or 0)}
 
     return {
         'items': merged_items,

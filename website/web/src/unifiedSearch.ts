@@ -10,7 +10,7 @@ const common=['sources','q','field','sort','view','k','terms','limit','year_from
 export const ieeeKeys=['venue_tags','kind','venue','abstract_state','keywords_state','author_source','author_id','author_unidentified'] as const;
 export const arxivKeys=['category'] as const;
 export const cnkiKeys=['degree','institution','advisor','major','clc','has_fulltext'] as const;
-export const fieldSources:Record<string,Source[]>={all:allSources,title:allSources,authors:allSources,abstract:allSources,keywords:['ieee','cnki'],body:['ieee'],categories:['arxiv'],advisor:['cnki'],institution:['cnki'],major:['cnki'],clc:['cnki']};
+export const fieldSources:Record<string,Source[]>={all:allSources,title:allSources,authors:allSources,abstract:allSources,keywords:['ieee','cnki'],body:['ieee','cnki'],categories:['arxiv'],advisor:['cnki'],institution:['cnki'],major:['cnki'],clc:['cnki']};
 const fieldOrder=['all','title','authors','keywords','abstract','body','categories','advisor','institution','major','clc'];
 
 export function blankFilters(limit:string,available:Source[]=configuredSources()):UnifiedFilters{

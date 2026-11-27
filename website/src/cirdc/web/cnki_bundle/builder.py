@@ -60,7 +60,8 @@ def _safe_existing(root, target):
         raise ValueError("bundle_symlink")
 
 
-def build_bundle(source, raw_root, paper, *, converter_config=None, mineru_output=None, mineru_config=None):
+def build_bundle(source, raw_root, paper, *, converter_config=None, mineru_output=None, mineru_config=None,
+                 fulltext_sqlite_path=None):
     """Publish manifest last. A failure never replaces an earlier good bundle.
 
     The builder produces a Stage-4 patch but never writes metadata databases.
@@ -209,5 +210,8 @@ def build_bundle(source, raw_root, paper, *, converter_config=None, mineru_outpu
                 if not render_target.exists():
                     os.replace(stage / "derived" / render_id, render_target)
                 os.replace(stage / "manifest.json", target / "manifest.json")
+        if fulltext_sqlite_path and manifest["reading_state"] == "ready" and paper_id is not None:
+            from ..cnki_fulltext import index_bundle
+            index_bundle(fulltext_sqlite_path, target, paper_id=paper_id)
     return {"bundle": str(target), "manifest": manifest,
             "enrich_patch": str(target / "derived" / render_id / "enrich_patch.json")}
