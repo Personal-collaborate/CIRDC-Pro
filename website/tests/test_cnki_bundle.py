@@ -331,6 +331,37 @@ def test_direct_pdf_and_kdh_need_no_converter(tmp_path, kdh):
     assert result["page_count"] == 3 and destination.read_bytes().rstrip() == original.rstrip()
 
 
+@pytest.mark.parametrize("kdh", [False, True])
+def test_configured_converter_skips_inspect_for_direct_formats(tmp_path, monkeypatch, tool_config, kdh):
+    monkeypatch.setattr(converter, "_version", lambda *_a, **_kw: "0.8.1")
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("direct conversion must not call external inspect")
+
+    monkeypatch.setattr(converter, "_external_inspect", forbidden)
+    encrypted = tmp_path / "encrypted.pdf"
+    with fitz.open(stream=pdf_bytes(1), filetype="pdf") as document:
+        document.save(encrypted, encryption=fitz.PDF_ENCRYPT_AES_128, owner_pw="owner", user_pw="")
+    source = tmp_path / "source.bin"
+    original = encrypted.read_bytes()
+    source.write_bytes(kdh_bytes(original) if kdh else original)
+    out = tmp_path / "converted.pdf"
+    result = converter.convert_file(source, out, tool_config)
+    assert result["tool_probe"] is None and out.read_bytes().rstrip() == original.rstrip()
+
+
+def test_caj_stub_sanitization_preserves_header_offsets_and_newlines():
+    prefix = b"\r\n842 0 obj\r<< /Payload (preserved) >>\rendobj\n"
+    stub = b"832 0 obj\r<\r\n"
+    suffix = b"843 0 obj\r<< >>\rendobj\n"
+    data = container_bytes("CAJ", [prefix + stub + suffix], toc=TOC[:1])
+    result = converter._sanitize_caj_aborted_objects(data)
+    assert len(result) == len(data)
+    assert result[:-len(stub + suffix)] == data[:-len(stub + suffix)]
+    assert result.endswith(b"         \r \r\n" + suffix)
+    assert inspector.inspect_bytes(result)["toc"] == inspector.inspect_bytes(data)["toc"]
+
+
 def test_source_changed_guard(tmp_path):
     source = tmp_path / "source.pdf"
     source.write_bytes(pdf_bytes())
@@ -511,6 +542,20 @@ def test_bundle_paths_and_symlinks_are_confined(tmp_path):
     with pytest.raises(ValueError, match="escape"):
         builder.build_bundle(source, raw, {"cnki_id": "CDFD:fixture"})
     assert not list(outside.iterdir())
+
+
+def test_bundle_keeps_catalog_fingerprint_identity_as_reader_namespace(tmp_path):
+    from cirdc.web.cnki_resources import LocalBundleProvider
+
+    source = tmp_path / "source.pdf"
+    source.write_bytes(pdf_bytes(1))
+    root = tmp_path / "raw"
+    paper = {"cnki_id": "CNKI:0123456789abcdef0123", "db_code": "CDFD", "paper_id": 1}
+    built = builder.build_bundle(source, root, paper)
+    assert Path(built["bundle"]).parent.name == "CNKI"
+    assert LocalBundleProvider(root).summary(paper)["resources"]["pdf"]["state"] == "ready"
+    with pytest.raises(ValueError, match="cnki_db_code_mismatch"):
+        builder.build_bundle(source, root, {**paper, "cnki_id": "CMFD:fixture"})
 
 
 def zip_bytes(files):
@@ -803,3 +848,92 @@ def test_appinfo_citations_and_ocr_abstract_both_retain_attribution(tmp_path, mo
     assert patch["abstract"] == ZH_ABSTRACT
     assert patch["references"][0]["title"] == "Reference"
     assert set(patch["enriched_sources"]) == {"fulltext_extract", "c8_appinfo"}
+
+
+def test_visible_vector_text_excludes_hidden_overlays_but_ocr_only_survives():
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((20, 30), "Visible")
+        page.insert_text((20, 30), "Hidden", render_mode=3)
+        page.insert_text((20, 30), "Hidden", render_mode=3)
+        ocr = pdf.new_page()
+        ocr.insert_text((20, 30), "OCR only", render_mode=3)
+        assert extractor.extract_pdf_page_text(pdf[0]).strip() == "Visible"
+        assert extractor.extract_pdf_page_text(pdf[1]).strip() == "OCR only"
+    assert extractor._dedup_tripled_line("WithWithWith improved results") == "With improved results"
+    assert extractor._dedup_tripled_line("测试文本测试文本测试文本") == "测试文本"
+
+
+def test_calibrated_legacy_cover_and_multipage_abstract():
+    patch = extractor.extract_thesis_enrich_patch([
+        "分类号 TN2 密级：公开\n申请学位 博士   学科、专业 物理电子学 导师：某某\n"
+        "Fixture University\nA Waveguide Research Thesis\nfor Optical Systems\nA Dissertation Submitted to",
+        "示例大学博士学位论文\n摘 要\n\n摘 要\n这是足够完整的中文摘要正文。\nI",
+        "示例大学博士学位论文\n这一段在下一页继续。\n关键词：光波导 激光扫描\nII",
+        "ABSTRACT\n\nABSTRACT\nThis abstract has enough text.\nIII",
+        "It also spans multiple pages.\nIndex: optical waveguides; optical phased arrays; "
+        "scanning and beam\npropagation; diffraction analysis\nIV",
+    ])
+    assert patch["abstract"] == "这是足够完整的中文摘要正文。\n\n这一段在下一页继续。"
+    assert patch["abstract_en"] == "This abstract has enough text.\n\nIt also spans multiple pages."
+    assert patch["keywords"] == ["光波导", "激光扫描"]
+    assert patch["keywords_en"][-2:] == ["scanning and beam propagation", "diffraction analysis"]
+    assert patch["title_en"] == "A Waveguide Research Thesis for Optical Systems"
+    assert patch["major"] == "物理电子学" and patch["clc_codes"] == ["TN2"]
+
+
+@pytest.mark.parametrize(("citation", "authors", "title"), [
+    ("Won Namgoong，Teresa H Meng.Direct-Conversion RF Receiver Design[J]. 2000.",
+     ["Won Namgoong", "Teresa H Meng"], "Direct-Conversion RF Receiver Design"),
+    ("Loh G.H., Xie Y., Black B., Processor design for 3D integration[J]. 2008.",
+     ["Loh G.H.", "Xie Y.", "Black B."], "Processor design for 3D integration"),
+    ("Sridhar A, Vincenzi A, et al., 3D-ICE thermal model[J]. 2014.",
+     ["Sridhar A", "Vincenzi A", "et al."], "3D-ICE thermal model"),
+    ("Rahman A, Reif R, System-level perform-\nance evaluation[J]. 2001.",
+     ["Rahman A", "Reif R"], "System-level perform-ance evaluation"),
+    ("Ninomiya Y., Ultrahigh resolving electrooptic prism array light deflectors, IEEE J. Quantum Electro. 1973, 791-795",
+     ["Ninomiya Y."], "Ultrahigh resolving electrooptic prism array light deflectors"),
+    ("梁华伟, 石顺祥, 李家立, 非平行波导耦合理论研究, 物理学报, 2007, 56(4), 2293-2297",
+     ["梁华伟", "石顺祥", "李家立"], "非平行波导耦合理论研究"),
+    ("A. 示例夫，P. 叶著，于某译，光学材料中的波传播，示例出版社，1991",
+     ["A. 示例夫", "P. 叶著", "于某译"], "光学材料中的波传播"),
+    ("《光学手册》编写组，光学手册，北京，示例出版社，2004",
+     ["《光学手册》编写组"], "光学手册"),
+])
+def test_legacy_author_title_separators(citation, authors, title):
+    ref = extractor.parse_reference(citation, 1)
+    assert ref["authors"] == authors and ref["title"] == title and ref["year"] >= 1973
+
+
+def test_reference_page_furniture_and_numbered_publications_heading():
+    pages = [
+        "参考文献\n[1] Unrelated. A first reference[J].\n100",
+        "示例大学博士学位论文\n参考文献\nVolume 2.\n[2] Unrelated. A second reference[J].\n"
+        "二、发表学术论文情况\n[3] Excluded. 101",
+    ]
+    refs = extractor.extract_thesis_enrich_patch(
+        pages, toc=[{"title": "参考文献", "page": 1, "level": 1}])["references"]
+    assert [ref["order"] for ref in refs] == [1, 2]
+    assert refs[0]["text"].endswith("Volume 2.")
+
+
+def test_mineru_413_headings_page_furniture_and_unit_bbox(tmp_path):
+    path = tmp_path / "structured_content.json"
+    path.write_text(json.dumps({"pages": [{"page_idx": 2, "blocks": [
+        {"type": "doc_title", "content": "1. 绪论", "level": 8},
+        {"type": "paragraph_title", "content": "1.1 研究", "level": 2},
+        *({"type": kind, "content": "Discard"} for kind in sorted(mineru.PAGE_FURNITURE)),
+        {"type": "image", "content": "", "image_source": "images/figure.jpg",
+         "captions": [{"content": "图 1"}, "Caption"], "bbox": [.5, .5, 1.02, 1.01]},
+    ]}]}))
+    blocks, directory, _info = mineru.read_output(tmp_path)
+    assert [block.get("text_level") for block in blocks] == [6, 2, None]
+    assert blocks[-1]["img_path"] == "images/figure.jpg"
+    assert blocks[-1]["bbox_space"] == "normalized_1"
+    pdf = tmp_path / "source.pdf"
+    pdf.write_bytes(pdf_bytes())
+    body, toc, assets, pages = rendering.render_blocks(
+        blocks, pdf, directory, tmp_path / "assets", [{"title": "第一章 绪论", "level": 1, "page": 1}])
+    assert toc[0]["alignment"] == "page_and_title"
+    assert "Discard" not in body and "图 1 Caption" in body and "Discard" not in pages[2]
+    assert assets[0]["width"] == 500

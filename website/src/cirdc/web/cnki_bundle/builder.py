@@ -12,12 +12,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .converter import convert_file, file_sha256, validate_pdf
-from .extractor import extract_thesis_enrich_patch
+from .extractor import extract_pdf_page_text, extract_thesis_enrich_patch
 from .inspector import MAX_INPUT, UnsupportedSource, inspect_file
 from .mineru import MinerUError, fetch_output, read_output
 from .rendering import render_blocks
 
-BUNDLE_VERSION = "cnki-bundle-v1"
+BUNDLE_VERSION = "cnki-bundle-v2"
 
 
 def safe_item_key(value):
@@ -41,7 +41,15 @@ def _tree_hashes(root):
 
 def _merge_patch(base, supplement):
     sources = list(dict.fromkeys(base["enriched_sources"] + supplement["enriched_sources"]))
-    base.update(supplement)
+    for field, value in supplement.items():
+        if field == "references" and len(value) > len(base.get(field, ())):
+            base[field] = value
+        elif field in {"keywords", "keywords_en"}:
+            abstract = "abstract_en" if field == "keywords_en" else "abstract"
+            if abstract not in base or base[abstract] == supplement.get(abstract):
+                base.setdefault(field, value)
+        else:
+            base.setdefault(field, value)
     base["enriched_sources"] = sources
 
 
@@ -65,7 +73,11 @@ def build_bundle(source, raw_root, paper, *, converter_config=None, mineru_outpu
     db_code, separator, item_key = cnki_id.partition(":")
     if db_code not in {"CDFD", "CMFD", "CDMD", "CNKI"} or not separator or not item_key:
         raise ValueError("invalid_cnki_identity")
-    if paper.get("db_code", db_code) != db_code:
+    catalog_code = paper.get("db_code", db_code)
+    # A fingerprint identity can survive classification into a thesis catalog.
+    # The bundle path must still use the identity prefix the reader resolves.
+    fallback_identity = db_code == "CNKI" and re.fullmatch(r"[a-f0-9]{20}", item_key)
+    if catalog_code != db_code and not (fallback_identity and catalog_code in {"CDFD", "CMFD", "CDMD"}):
         raise ValueError("cnki_db_code_mismatch")
     paper_id = paper.get("paper_id", paper.get("id"))
     if paper_id is not None and (type(paper_id) is not int or paper_id < 1):
@@ -113,7 +125,7 @@ def build_bundle(source, raw_root, paper, *, converter_config=None, mineru_outpu
             _json(original / "source_probe.json", probe)
             pdf_path = original / "paper.pdf"
             with fitz.open(pdf_path) as pdf:
-                pdf_pages = [page.get_text(sort=True) for page in pdf]
+                pdf_pages = [extract_pdf_page_text(page) for page in pdf]
             parse_info, blocks, input_root = None, None, None
             if mineru_config is not None:
                 max_pages = int(mineru_config.get("max_pages", 400))
@@ -161,8 +173,7 @@ def build_bundle(source, raw_root, paper, *, converter_config=None, mineru_outpu
                               "cnki_id": cnki_id, "paper_id": paper_id}
                 patch = extract_thesis_enrich_patch(pdf_pages, **patch_args)
                 if parsed_pages is not None:
-                    # Prefer complete OCR fields, retaining PDF-only fields when
-                    # the parser did not recognise a corresponding section.
+                    # Keep complete vector fields and fill gaps from the parser.
                     parsed_patch = extract_thesis_enrich_patch(parsed_pages, **patch_args)
                     _merge_patch(patch, parsed_patch)
                 if blocks and parse_info.get("page_mapping") == "unavailable":

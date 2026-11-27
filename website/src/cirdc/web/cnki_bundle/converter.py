@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
@@ -141,6 +142,25 @@ def validate_pdf(path, expected_pages=None):
     return {"page_count": count, "size_bytes": info.st_size, "sha256": file_sha256(path)}
 
 
+def _sanitize_caj_aborted_objects(data: bytes) -> bytes:
+    if not data.startswith(b"CAJ\0"):
+        return data
+    pages, table = struct.unpack_from("<II", data, 0x10)
+    if not pages:
+        return data
+    first_offset = min(struct.unpack_from("<III", data, table + i * 12)[0] for i in range(pages))
+    markers = re.compile(rb"(?:^|(?<=[\r\n]))(\d+\s+0\s+obj\b)")
+    starts = [match.start(1) for match in markers.finditer(data, first_offset)]
+    sanitized = None
+    for start, end in zip(starts, starts[1:] + [len(data)]):
+        chunk = data[start:end]
+        if b"endobj" not in chunk:
+            if sanitized is None:
+                sanitized = bytearray(data)
+            sanitized[start:end] = re.sub(rb"[^\r\n]+", lambda m: b" " * len(m[0]), chunk)
+    return bytes(sanitized) if sanitized is not None else data
+
+
 def convert_file(source, destination, config=None, *, probe=None):
     """Copy/decrypt or convert, validate both probes, then replace one output."""
     config = config or ConverterConfig()
@@ -161,7 +181,10 @@ def convert_file(source, destination, config=None, *, probe=None):
         tool_report = None
         if config.caj2pdf_bin:
             version = _version(config, cwd, deadline=deadline)
-            tool_report = _external_inspect(config, staged, probe, cwd, deadline=deadline)
+            if probe["format"] not in {"PDF", "KDH"}:
+                if probe["format"] == "CAJ":
+                    staged.write_bytes(_sanitize_caj_aborted_objects(staged.read_bytes()))
+                tool_report = _external_inspect(config, staged, probe, cwd, deadline=deadline)
         else:
             version = "python-direct-v1"
         if probe["format"] == "PDF":

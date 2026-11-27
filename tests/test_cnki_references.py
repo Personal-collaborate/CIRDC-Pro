@@ -9,7 +9,7 @@ import pytest
 from test_cnki_shards import mysql_options  # noqa: F401 - shared isolated-server fixture
 
 from cirdc.cnki import index, pipeline, references, shards
-from cirdc.cnki.reference_linker import ReferenceLinker, normalize_reference
+from cirdc.cnki.reference_linker import ReferenceLinker, first_surname, normalize_reference
 from cirdc.cnki.store import LocalStore
 
 IEEE_DOI = '10.1109/jssc.2023.3281234'
@@ -165,6 +165,42 @@ def test_arxiv_fts_layout_and_document_doi(library, tmp_path):
     db.commit()
     db.close()
     assert link({**library, 'reference_indexes': {'arxiv': str(path)}}, doi=ARXIV_DOI)['target_url'] == '/arxiv/papers/10'
+
+
+@pytest.mark.parametrize(('value', 'surname'), [
+    ('Loh G.H.', 'loh'), ('Zhu Z.M.', 'zhu'), ('Rahman A', 'rahman'), ('Abdullah M F', 'abdullah'),
+    ('Nguyen J.-M.', 'nguyen'), ('John Smith AND Jane Doe', 'smith'),
+    ('Loh，G. H.; Reif, R.', 'loh'), ('张三等', '张'), ('欧阳某；张三', '欧阳'),
+    ('John Smith et al.', 'smith'), ('J. Smith', 'smith'),
+])
+def test_first_surname_handles_initials_and_multiple_author_formats(value, surname):
+    assert first_surname(value) == surname
+
+
+def test_indexed_doi_handles_mixed_spellings_and_keeps_ambiguity(library):
+    with sqlite3.connect(library['reference_indexes']['ieee']) as db:
+        db.execute('UPDATE docs SET doi=? WHERE id=1', ('10.1109/JoUrNal.2023.3281234',))
+    item = link(library, doi='10.1109/journal.2023.3281234')
+    assert item['target_id'] == '101' and item['match_method'] == 'doi'
+    with sqlite3.connect(library['reference_indexes']['ieee']) as db:
+        db.execute('INSERT INTO docs VALUES (2,?,?,?,?,?)',
+                   ('102', '10.1109/journal.2023.3281234', 'Another article', 'John Smith', 2023))
+    assert link(library, doi='10.1109/journal.2023.3281234')['match_method'] == 'ambiguous_doi'
+
+
+def test_ieee_fts_prefilter_rechecks_year_title_and_surname(library):
+    with sqlite3.connect(library['reference_indexes']['ieee']) as db:
+        db.execute("CREATE VIRTUAL TABLE search USING fts5(title, content='docs', content_rowid='id')")
+        db.execute("INSERT INTO search(search) VALUES('rebuild')")
+    with ReferenceLinker(library) as linker:
+        trace = []
+        linker.sources['ieee']['db'].set_trace_callback(trace.append)
+        item = normalize_reference(dict(title=LONG_TITLE, year=2023, authors=['Smith J.H.']), 1)
+        assert linker.link(item)['target_id'] == '101'
+        assert any('search MATCH' in sql and 'LIMIT 64' in sql for sql in trace)
+        assert any('d.id IN (1)' in sql and 'cnki_norm_title' in sql for sql in trace)
+        assert linker.link({**item, 'authors': ['Doe J.']})['target_kind'] == 'scholar'
+        assert linker.link({**item, 'year': 2020})['target_kind'] == 'scholar'
 
 
 def test_snapshots_immutable_idempotent_and_paginated(store):
