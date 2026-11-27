@@ -1,24 +1,26 @@
 import type {SearchOptions} from './searchOptions';
-export type Source='ieee'|'arxiv';
-export const allSources:Source[]=['ieee','arxiv'];
+export type Source='ieee'|'arxiv'|'cnki';
+export const allSources:Source[]=['ieee','arxiv','cnki'];
+export function configuredSources():Source[]{return typeof document!=='undefined'&&document.querySelector('meta[name="cirdc-cnki"][content="enabled"]')?[...allSources]:['ieee','arxiv'];}
 /** Every key of the home page query. IEEE and arXiv filters stay in state while their source is unchecked. */
 export type UnifiedFilters=SearchOptions&{sources:string;limit:string;year_from:string;year_to:string;
  venue_tags:string;kind:string;venue:string;abstract_state:string;keywords_state:string;author_source:string;author_id:string;author_unidentified:string;
- category:string};
+ category:string;degree:string;institution:string;advisor:string;major:string;clc:string;has_fulltext:string};
 const common=['sources','q','field','sort','view','k','terms','limit','year_from','year_to'] as const;
 export const ieeeKeys=['venue_tags','kind','venue','abstract_state','keywords_state','author_source','author_id','author_unidentified'] as const;
 export const arxivKeys=['category'] as const;
-export const fieldSources:Record<string,Source[]>={all:allSources,title:allSources,authors:allSources,abstract:allSources,keywords:['ieee'],body:['ieee'],categories:['arxiv']};
-const fieldOrder=['all','title','authors','keywords','abstract','body','categories'];
+export const cnkiKeys=['degree','institution','advisor','major','clc','has_fulltext'] as const;
+export const fieldSources:Record<string,Source[]>={all:allSources,title:allSources,authors:allSources,abstract:allSources,keywords:['ieee','cnki'],body:['ieee'],categories:['arxiv'],advisor:['cnki'],institution:['cnki'],major:['cnki'],clc:['cnki']};
+const fieldOrder=['all','title','authors','keywords','abstract','body','categories','advisor','institution','major','clc'];
 
-export function blankFilters(limit:string):UnifiedFilters{
- return {sources:'ieee,arxiv',q:'',field:'all',sort:'',view:'',k:'',terms:'',limit,year_from:'',year_to:'',venue_tags:'',kind:'',venue:'',abstract_state:'',keywords_state:'',author_source:'',author_id:'',author_unidentified:'',category:''};
+export function blankFilters(limit:string,available:Source[]=configuredSources()):UnifiedFilters{
+ return {sources:available.join(','),q:'',field:'all',sort:'',view:'',k:'',terms:'',limit,year_from:'',year_to:'',venue_tags:'',kind:'',venue:'',abstract_state:'',keywords_state:'',author_source:'',author_id:'',author_unidentified:'',category:'',degree:'',institution:'',advisor:'',major:'',clc:'',has_fulltext:''};
 }
 /** Checked sources in a stable order; an empty or unknown value means both. */
 export function selectedSources(value:string):Source[]{
  const wanted=new Set(value.split(',').map(part=>part.trim().toLowerCase()));
  const chosen=allSources.filter(source=>wanted.has(source));
- return chosen.length?chosen:[...allSources];
+ return chosen.length?chosen:configuredSources();
 }
 /** At least one source stays checked. */
 export function toggleSource(value:string,source:Source,checked:boolean){
@@ -39,18 +41,18 @@ export function fieldOnlySource(field:string,sources:Source[]):Source|null{
 export function effectiveSort(f:Pick<UnifiedFilters,'q'|'sort'>){return f.sort||(f.q.trim()?'relevance':'year');}
 
 /** Read the home page URL; the retired `source=arxiv` mode opens with only arXiv checked. */
-export function filtersFromSearch(search:string,limit:string):UnifiedFilters{
- const params=new URLSearchParams(search),f=blankFilters(limit);
+export function filtersFromSearch(search:string,limit:string,available:Source[]=configuredSources()):UnifiedFilters{
+ const params=new URLSearchParams(search),f=blankFilters(limit,available);
  for(const key of Object.keys(f) as (keyof UnifiedFilters)[])if(params.has(key))f[key]=params.get(key)||'';
- if(!params.has('sources')&&params.get('source')==='arxiv')f.sources='arxiv';
- f.sources=selectedSources(f.sources).join(',');
+ if(!params.has('sources')&&allSources.includes(params.get('source') as Source))f.sources=params.get('source')!;
+ f.sources=(selectedSources(f.sources).filter(source=>available.includes(source)).join(',')||available.join(','));
  if(!fieldsFor(selectedSources(f.sources)).includes(f.field))f.field='all';
  return f;
 }
 /** Only conditions of checked sources appear in the URL and the request. */
 export function activeEntries(f:UnifiedFilters){
  const sources=selectedSources(f.sources);
- const keys=[...common,...(sources.includes('ieee')?ieeeKeys:[]),...(sources.includes('arxiv')?arxivKeys:[])];
+ const keys=[...common,...(sources.includes('ieee')?ieeeKeys:[]),...(sources.includes('arxiv')?arxivKeys:[]),...(sources.includes('cnki')?cnkiKeys:[])];
  return keys.filter(key=>!!f[key]).map(key=>[key,f[key]] as [string,string]);
 }
 export function searchHref(f:UnifiedFilters){return '/?'+new URLSearchParams(activeEntries(f));}
@@ -65,7 +67,7 @@ export function requestParams(f:UnifiedFilters,venueNumbers:(tags:string)=>strin
 /** Rows of both sources share one selection; the key names the source so equal numeric ids never collide. */
 export function paperKey(source:Source,id:string|number){return source+':'+id;}
 export function parsePaperKey(key:string):{source?:Source;id:string}{
- const match=/^(ieee|arxiv):(.+)$/.exec(key);
+ const match=/^(ieee|arxiv|cnki):(.+)$/.exec(key);
  return match?{source:match[1] as Source,id:match[2]}:{id:key};
 }
 

@@ -1,0 +1,523 @@
+"""Shard coverage, identity, quality and reverse-writeback acceptance cases."""
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from cirdc.cnki import index, model, pipeline, quality, shards
+from cirdc.cnki.store import LocalStore
+
+SHARD = 'CDFD/CLC/TN4/2026'
+DOI = '10.27154/d.cnki.ghnsu.2026.000131'
+
+
+@pytest.fixture
+def config(tmp_path):
+    return dict(raw_root=str(tmp_path / 'data'), state_dir=str(tmp_path / 'state'),
+                index_path=str(tmp_path / 'state' / 'cnki.sqlite'), database_id='cnki-shards-test')
+
+
+def record(number=1, **kwargs):
+    return dict(title=f'集成电路研究{number}', author=f'作者{number}', institution='示例大学',
+                degree='doctoral', degree_year=2026, **kwargs)
+
+
+def export_file(tmp_path, records, name='batch.jsonl'):
+    path = tmp_path / name
+    path.write_text(''.join(json.dumps(doc, ensure_ascii=False) + '\n' for doc in records), encoding='utf-8')
+    return path
+
+
+def local_rows(config, table='documents'):
+    store = LocalStore(config)
+    try:
+        return store.query(f'SELECT * FROM {table}')
+    finally:
+        store.close()
+
+
+def test_abstract_states_and_refworks_issue(tmp_path):
+    for text in (None, '', ' \n '):
+        assert quality.classify_abstract_state(text) == 'pending'
+    for ending in ('...', '…', '......', '，...'):
+        assert quality.classify_abstract_state('研究' * 500 + ending) == 'preview'
+    for marker in ('[截断]', '（略）'):
+        assert quality.classify_abstract_state('摘要' + marker) == 'preview'
+    assert quality.classify_abstract_state('完整短摘要' * 90 + '。') == 'complete'
+    path = tmp_path / 'refworks.txt'
+    path.write_text(f'RT Dissertation/Thesis\nA1戴锋\nT1 标题\nPB 示例大学\nCL 博士\nYR 2026\nIS 09\nDO {DOI}\nAB ' + '字' * 1000 + '...\n')
+    from cirdc.cnki.importers import iter_records
+    raw, ref, digest, fmt = next(iter_records(path))
+    item = model.normalize(raw, source=fmt, raw_ref=ref, raw_hash=digest)
+    assert item['document']['issue_code'] == '09'
+    assert item['document']['unit_code'] == 'ghnsu'
+    assert item['document']['kns_filename'] is None
+    assert item['document']['doi_slug'] == 'd.cnki.ghnsu.2026.000131'
+    assert item['document']['abstract_state'] == 'preview'
+
+
+@pytest.mark.parametrize('db_code', shards.DB_CODES)
+@pytest.mark.parametrize('scope_type', shards.SCOPE_TYPES)
+def test_plan_scope_db_year_validation_and_zero(config, db_code, scope_type):
+    shard_id = f'{db_code}/{scope_type}/safe-key/0000'
+    snapshot = shards.plan(config, shard_id, 0)
+    assert snapshot['coverage']['status'] == 'source_no_data'
+    assert shards.status(config)['shards'][shard_id]['status'] == 'source_no_data'
+    with pytest.raises(ValueError, match='invalid_shard_id'):
+        shards.plan(config, f'{db_code}/{scope_type}/../2026', 1)
+    with pytest.raises(ValueError, match='invalid_shard_id'):
+        shards.plan(config, f'{db_code}/{scope_type}/safe/1977', 1)
+
+
+def test_split_parent_and_safe_leaf(config):
+    parent = shards.plan(config, SHARD, 6001)
+    assert parent['coverage']['status'] == 'split'
+    leaf = shards.plan(config, 'CDFD/CLC/TN432/2026', 3000, parent=SHARD)
+    assert leaf['shard']['parent_shard_id'] == SHARD
+    assert shards.plan(config, 'CDFD/UNIT/ghnsu/2026', 6000)['coverage']['status'] == 'partial'
+
+
+def test_missing_intervals_overlap_replay_and_evidence(config, tmp_path):
+    shards.plan(config, SHARD, 125)
+    middle = export_file(tmp_path, [record(n) for n in range(51, 101)])
+    snapshot = shards.stage_batch(config, middle, SHARD, '51-100')
+    assert snapshot['coverage']['missing_item_ranges'] == ['1-50', '101-125']
+    assert snapshot['coverage']['missing_page_ranges'] == ['1-1', '3-3']
+    snapshot = shards.stage_batch(config, middle, SHARD, '51-100')
+    assert len(snapshot['coverage']['batches']) == 1
+    batch = snapshot['coverage']['batches'][0]
+    evidence = shards.safe_path(config, batch['evidence_ref'])
+    assert evidence.read_bytes() == middle.read_bytes()
+    assert hashlib.sha256(evidence.read_bytes()).hexdigest() == batch['sha256']
+    for start, end in ((1, 50), (101, 125)):
+        source = export_file(tmp_path, [record(n) for n in range(start, end + 1)])
+        snapshot = shards.stage_batch(config, source, SHARD, f'{start}-{end}')
+    assert snapshot['coverage']['status'] == 'complete'
+    assert snapshot['coverage']['collected_unique'] == 125
+    assert snapshot['coverage']['missing_page_ranges'] == []
+    target = shards.safe_path(config, shards.relative_path(SHARD))
+    assert list((target.parent / '.backups').iterdir())
+
+
+def test_short_batch_rejected_and_explicit_short_stays_partial(config, tmp_path):
+    shards.plan(config, SHARD, 5)
+    source = export_file(tmp_path, [record(1)])
+    with pytest.raises(ValueError, match='batch_count_mismatch'):
+        shards.stage_batch(config, source, SHARD, '1-3')
+    assert not shards.read(config, SHARD)['coverage']['batches']
+    with pytest.raises(ValueError, match='short_batch_reason_required'):
+        shards.stage_batch(config, source, SHARD, '1-3', allow_short_batch=True)
+    snapshot = shards.stage_batch(config, source, SHARD, '1-3', allow_short_batch=True, short_reason='源导出缺条')
+    assert snapshot['coverage']['missing_item_ranges'] == ['2-5']
+    assert snapshot['coverage']['status'] == 'partial'
+    snapshot = shards.stage_batch(config, source, SHARD, '2-5')
+    assert snapshot['coverage']['missing_item_ranges'] == ['3-5']
+    assert snapshot['coverage']['status'] == 'partial'
+
+
+def test_mismatch_split_and_traversal_rejections(config, tmp_path):
+    source = export_file(tmp_path, [record()])
+    shards.plan(config, SHARD, 6001)
+    with pytest.raises(ValueError, match='shard_requires_split'):
+        shards.stage_batch(config, source, SHARD, '1-1')
+    for invalid in ('CDFD/CLC/../../2026', 'CDFD/CLC/space key/2026', 'CDFD/CLC/key/2201'):
+        with pytest.raises(ValueError):
+            shards.plan(config, invalid, 1)
+    with pytest.raises(ValueError, match='invalid_dataset_path'):
+        shards.safe_path(config, '../escape')
+    other = 'CDFD/UNIT/ghnsu/2025'
+    shards.plan(config, other, 1)
+    with pytest.raises(ValueError, match='batch_shard_mismatch'):
+        shards.stage_batch(config, source, other, '1-1')
+
+
+def test_four_identifier_levels_and_degree_upgrade(config, tmp_path):
+    # A fallback-only record is linked to a DOI and later to its KNS filename.
+    source = export_file(tmp_path, [record()])
+    pipeline.import_local(config, source)
+    first = local_rows(config)[0]
+    original_id, primary = first['id'], first['cnki_id']
+    source = export_file(tmp_path, [record(doi=DOI)])
+    pipeline.import_local(config, source)
+    source = export_file(tmp_path, [record(doi=DOI.upper(), kns_filename='102600001.NH')])
+    pipeline.import_local(config, source)
+    rows = local_rows(config)
+    assert len(rows) == 1
+    assert rows[0]['id'] == original_id and rows[0]['cnki_id'] == primary
+    assert rows[0]['kns_filename'] == '102600001.nh'
+    aliases = {(row['alias_kind'], row['alias_value']) for row in local_rows(config, 'paper_aliases')}
+    assert ('doi', DOI) in aliases
+    assert ('doi_slug', 'd.cnki.ghnsu.2026.000131') in aliases
+    assert ('kns_filename', '102600001.nh') in aliases
+    assert ('cnki_id', 'CDFD:102600001.nh') in aliases
+    assert rows[0]['dedup_fingerprint']
+    source = export_file(tmp_path, [dict(title='待确认学位', degree_year=2026, db_code='CDMD', filename='unknown.nh')])
+    pipeline.import_local(config, source)
+    unknown = next(row for row in local_rows(config) if row['title'] == '待确认学位')
+    source = export_file(tmp_path, [dict(title='待确认学位', degree_year=2026, db_code='CDFD', degree='doctoral', filename='unknown.nh')])
+    pipeline.import_local(config, source)
+    upgraded = next(row for row in local_rows(config) if row['title'] == '待确认学位')
+    assert upgraded['id'] == unknown['id']
+    assert upgraded['db_code'] == 'CDFD' and upgraded['degree'] == 'doctoral'
+    assert ('cnki_id', unknown['cnki_id']) in {
+        (row['alias_kind'], row['alias_value']) for row in local_rows(config, 'paper_aliases')}
+
+
+def test_doi_first_primary_stable_after_filename(config, tmp_path):
+    source = export_file(tmp_path, [record(doi=DOI)])
+    pipeline.import_local(config, source)
+    primary = local_rows(config)[0]['cnki_id']
+    source = export_file(tmp_path, [record(doi=DOI, kns_filename='102600001.nh')])
+    pipeline.import_local(config, source)
+    assert local_rows(config)[0]['cnki_id'] == primary
+
+
+def test_conflicting_strong_identifiers_do_not_merge_by_fingerprint(config, tmp_path):
+    source = export_file(tmp_path, [record(kns_filename='a0001.nh'), record(kns_filename='b0002.nh')])
+    pipeline.import_local(config, source)
+    assert len(local_rows(config)) == 2
+    # A bridge that points to both existing papers is rejected and rolled back.
+    store = LocalStore(config)
+    try:
+        with store.transaction():
+            store.upsert(model.normalize(record(kns_filename='a0001.nh', doi=DOI), source='jsonl', raw_ref='test', raw_hash='a'), 'a')
+        with pytest.raises(ValueError, match='ambiguous_paper_aliases'):
+            with store.transaction():
+                store.upsert(model.normalize(record(kns_filename='b0002.nh', doi=DOI), source='jsonl', raw_ref='test', raw_hash='b'), 'b')
+    finally:
+        store.close()
+    assert len(local_rows(config)) == 2
+
+
+def test_enrich_all_memberships_reimport_and_incremental_sync(config, tmp_path):
+    preview = '截断摘要' * 250 + '...'
+    source = export_file(tmp_path, [record(doi=DOI, abstract=preview)])
+    second = 'CDFD/TOPIC/chip/2026'
+    for shard_id in (SHARD, second):
+        shards.stage_batch(config, source, shard_id, '1-1', expected_total=1)
+    initial = pipeline.sync_local(config)
+    assert initial['synced'] == 2
+    unchanged = pipeline.sync_local(config)
+    assert unchanged['synced'] == 0 and unchanged['skipped'] == 2
+    paper = local_rows(config)[0]
+    before = {row['path']: row['sha256'] for row in local_rows(config, 'manifests')}
+    patch = tmp_path / 'patch.json'
+    patch.write_text(json.dumps(dict(cnki_id=paper['cnki_id'], fields=dict(
+        abstract='完整摘要。', abstract_state='complete', abstract_en='Complete abstract.',
+        title_en='Chip research', major='集成电路', clc_codes=['TN432']))), encoding='utf-8')
+    result = pipeline.enrich_local(config, patch)
+    assert result['rewritten'] == 2
+    for row in local_rows(config, 'manifests'):
+        data = shards.safe_path(config, row['path']).read_bytes()
+        assert row['sha256'] == row['digest'] == hashlib.sha256(data).hexdigest()
+        assert row['sha256'] != before[row['path']]
+        doc = json.loads(data)['records'][0]
+        assert doc['abstract'] == '完整摘要。' and doc['abstract_state'] == 'complete'
+        assert doc['title_en'] == 'Chip research'
+    assert pipeline.sync_local(config)['skipped'] == 2
+    # Reexporting the old preview cannot undo Stage 4, in JSON or SQLite.
+    shards.stage_batch(config, source, SHARD, '1-1')
+    pipeline.sync_local(config)
+    row = local_rows(config)[0]
+    assert row['abstract'] == '完整摘要。' and row['abstract_state'] == 'complete'
+    assert shards.read(config, SHARD)['records'][0]['abstract'] == '完整摘要。'
+    assert len(index.search(config, '集成电路', field='major')['results']) == 1
+    exported = json.loads((Path(config['raw_root']) / 'metadata' / 'papers.jsonl').read_text().splitlines()[0])
+    assert exported['abstract'] == '完整摘要。'
+    # Golden snapshots alone reconstruct the enriched database.
+    rebuilt = {**config, 'index_path': str(tmp_path / 'rebuild' / 'index.sqlite')}
+    pipeline.sync_local(rebuilt)
+    assert local_rows(rebuilt)[0]['abstract_state'] == 'complete'
+    assert local_rows(rebuilt)[0]['abstract'] == '完整摘要。'
+
+
+def test_writeback_failure_is_recoverable(config, tmp_path, monkeypatch):
+    source = export_file(tmp_path, [record(abstract='内容' * 500 + '...')])
+    pipeline.import_local(config, source)
+    row = local_rows(config)[0]
+    patch = tmp_path / 'patch.json'
+    patch.write_text(json.dumps(dict(paper_id=row['id'], abstract='补全成功。', abstract_state='complete')))
+    original = shards.write
+    monkeypatch.setattr(shards, 'write', lambda *args, **kwargs: (_ for _ in ()).throw(OSError('injected-write-failure')))
+    with pytest.raises(OSError, match='injected-write-failure'):
+        pipeline.enrich_local(config, patch)
+    failed = local_rows(config)[0]
+    assert failed['abstract'] == '补全成功。' and failed['shard_dirty'] == 1
+    monkeypatch.setattr(shards, 'write', original)
+    result = pipeline.sync_local(config)
+    assert result['recovered'] == 1
+    assert local_rows(config)[0]['shard_dirty'] == 0
+    assert shards.read(config, 'CDFD/ADHOC/default/2026')['records'][0]['abstract'] == '补全成功。'
+
+
+def test_atomic_replace_failure_preserves_prior_and_backup(tmp_path, monkeypatch):
+    path = tmp_path / 'snapshot.json'
+    shards.atomic_json(path, {'version': 1})
+    prior = path.read_bytes()
+    monkeypatch.setattr(shards.os, 'replace', lambda *args: (_ for _ in ()).throw(OSError('injected-replace-failure')))
+    with pytest.raises(OSError, match='injected-replace-failure'):
+        shards.atomic_json(path, {'version': 2})
+    assert path.read_bytes() == prior
+    assert next((tmp_path / '.backups').iterdir()).read_bytes() == prior
+    assert not list(tmp_path.glob('.staging-*'))
+
+
+def test_enrich_batch_validation_no_partial_acceptance(config, tmp_path):
+    pipeline.import_local(config, export_file(tmp_path, [record()]))
+    row = local_rows(config)[0]
+    patch = tmp_path / 'patch.json'
+    patch.write_text(json.dumps([dict(paper_id=row['id'], major='新专业'), dict(paper_id=999999, major='未知')]))
+    with pytest.raises(ValueError, match='unknown_enrich_paper'):
+        pipeline.enrich_local(config, patch)
+    assert local_rows(config)[0]['major'] is None
+    patch.write_text(json.dumps(dict(paper_id=row['id'], references=[])))
+    with pytest.raises(ValueError, match='unsupported_enrich_fields'):
+        pipeline.enrich_local(config, patch)
+
+
+def test_cli_commands_use_declared_local_config(config, tmp_path, monkeypatch, capsys):
+    from cirdc.cnki import __main__ as cli
+    monkeypatch.setattr(cli, 'load', lambda *args, **kwargs: config)
+    assert cli.main(['--config', 'private.json', 'shard-plan', '--db-code', 'CDFD', '--scope-type', 'CLC',
+                     '--scope-key', 'TN4', '--year', '2026', '--expected-total', '1']) == 0
+    source = export_file(tmp_path, [record()])
+    assert cli.main(['--config', 'private.json', 'stage-batch', str(source), '--shard', SHARD, '--items', '1-1']) == 0
+    assert cli.main(['--config', 'private.json', 'shard-status', SHARD]) == 0
+    assert cli.main(['--config', 'private.json', 'sync-local']) == 0
+    patch = tmp_path / 'patch.json'
+    patch.write_text(json.dumps(dict(paper_id=1, major='集成电路')))
+    assert cli.main(['--config', 'private.json', 'enrich-local', str(patch)]) == 0
+    assert local_rows(config)[0]['major'] == '集成电路'
+    capsys.readouterr()
+
+
+@pytest.fixture(scope='module')
+def mysql_options(tmp_path_factory):
+    """Own a private socket-only server; never use an existing service."""
+    import getpass
+    import shutil
+    import subprocess
+    import tempfile
+    import time
+
+    from cirdc.cnki.schema import connection
+    server = shutil.which('mariadbd') or shutil.which('mysqld')
+    installer = shutil.which('mariadb-install-db')
+    if not server or not installer:
+        pytest.skip('isolated SQL server tools unavailable')
+    data = tmp_path_factory.mktemp('cnki-sql')
+    with tempfile.TemporaryDirectory(prefix='cnki-socket-') as runtime:
+        socket = str(Path(runtime) / 'test.sock')
+        log = data / 'server.log'
+        with log.open('wb') as stream:
+            subprocess.run([installer, '--no-defaults', '--datadir=' + str(data / 'db'),
+                            '--auth-root-authentication-method=normal', '--skip-test-db'],
+                           check=True, stdout=stream, stderr=subprocess.STDOUT, timeout=30)
+            process = subprocess.Popen([server, '--no-defaults', '--datadir=' + str(data / 'db'),
+                                        '--socket=' + socket, '--pid-file=' + str(data / 'server.pid'),
+                                        '--skip-networking', '--innodb-buffer-pool-size=64M',
+                                        '--user=' + getpass.getuser()], stdout=stream, stderr=subprocess.STDOUT)
+            options = dict(unix_socket=socket, user='root')
+            try:
+                deadline = time.monotonic() + 20
+                while True:
+                    if process.poll() is not None:
+                        pytest.fail('isolated SQL server exited: ' + log.read_text())
+                    try:
+                        db = connection(options, database=False)
+                        db.close()
+                        break
+                    except Exception:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.05)
+                yield options
+            finally:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+
+
+def test_mysql_schema_sync_enrich_and_mirror(config, tmp_path, mysql_options, monkeypatch, capsys):
+    from cirdc.cnki import __main__ as cli
+    from cirdc.cnki.schema import connection, initialize, inspect
+    from cirdc.cnki.store import Store
+    options = {**mysql_options, 'database': 'cnki_wo1_test'}
+    db = connection(mysql_options, database=False)
+    with db.cursor() as cur:
+        cur.execute('CREATE DATABASE cnki_wo1_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci')
+    db.close()
+    db = connection(options)
+    identity = initialize(db)
+    assert inspect(db, identity)['status'] == 'ready'
+    assert inspect(db, 'incorrect-identity')['status'] == 'incompatible'
+    db.close()
+    config = {**config, 'mysql': options, 'database_id': identity}
+    Path(config['state_dir']).mkdir(parents=True)
+    Path(config['raw_root']).mkdir(parents=True)
+    monkeypatch.setattr(cli, 'load', lambda *args, **kwargs: config)
+    assert cli.main(['--config', 'private.json', 'db-check']) == 0
+    assert cli.main(['--config', 'private.json', 'doctor']) == 0
+    source = export_file(tmp_path, [record(doi=DOI, abstract='字' * 1000 + '...')])
+    for shard_id in (SHARD, 'CDFD/UNIT/ghnsu/2026'):
+        shards.stage_batch(config, source, shard_id, '1-1', expected_total=1)
+    store = Store(config)
+    try:
+        first = pipeline.sync_mysql(store)
+        assert first['imported'] == 2 and first['index']['documents'] == 1
+        paper = store.query('SELECT * FROM papers')[0]
+        assert paper['abstract_state'] == 'preview' and paper['unit_code'] == 'ghnsu'
+        assert len(store.query('SELECT * FROM paper_files')) == 2
+        assert pipeline.sync_mysql(store)['skipped'] == 2
+        source = export_file(tmp_path, [record(doi=DOI, kns_filename='102600001.nh')])
+        pipeline.import_mysql(store, source)
+        assert len(store.query('SELECT * FROM papers')) == 1
+        assert store.paper('CDFD:102600001.nh')['id'] == paper['id']
+        patch = tmp_path / 'patch.json'
+        patch.write_text(json.dumps(dict(paper_id=paper['id'], abstract='完整。', abstract_state='complete', major='微电子')))
+        assert cli.main(['--config', 'private.json', 'enrich', str(patch)]) == 0
+        # A previous reader transaction must be closed to observe another connection's commit.
+        store.db.rollback()
+        assert store.paper(paper_id=paper['id'])['document']['abstract'] == '完整。'
+        manifests = store.query('SELECT * FROM manifests')
+        for manifest in manifests:
+            digest = hashlib.sha256(shards.safe_path(config, manifest['path']).read_bytes()).hexdigest()
+            assert manifest['sha256'] == manifest['digest'] == digest
+        mirrored = local_rows(config)
+        assert mirrored[0]['abstract_state'] == 'complete'
+        assert mirrored[0]['kns_filename'] == '102600001.nh'
+        assert len(local_rows(config, 'paper_files')) == 3
+        assert len(local_rows(config, 'manifests')) == 3
+        assert local_rows(config, 'paper_aliases')
+        assert cli.main(['--config', 'private.json', 'sync']) == 0
+        store.db.rollback()
+        preview = export_file(tmp_path, [record(doi=DOI, abstract='字' * 1000 + '...')])
+        shards.stage_batch(config, preview, SHARD, '1-1')
+        pipeline.sync_mysql(store)
+        assert store.paper(paper_id=paper['id'])['abstract'] == '完整。'
+    finally:
+        store.close()
+    capsys.readouterr()
+
+
+def test_missing_text_keeps_preview_state_and_keywords(config, tmp_path):
+    pipeline.import_local(config, export_file(tmp_path, [record(abstract='字' * 1000 + '...', keywords=['电路'])]))
+    pipeline.import_local(config, export_file(tmp_path, [record()]))
+    row = local_rows(config)[0]
+    assert row['abstract_state'] == 'preview' and row['abstract']
+    assert row['keywords_state'] == 'complete' and row['keywords'] == '电路'
+
+
+def test_attested_complete_survives_reexport_and_rebuild(config, tmp_path):
+    preview = '字' * 1000 + '...'
+    source = export_file(tmp_path, [record(doi=DOI, abstract=preview)])
+    pipeline.import_local(config, source)
+    patch = tmp_path / 'patch.json'
+    attested = '正文' * 600 + '...'
+    patch.write_text(json.dumps(dict(paper_id=1, abstract=attested, abstract_state='complete')))
+    pipeline.enrich_local(config, patch)
+    pipeline.import_local(config, source)
+    rebuilt = {**config, 'index_path': str(tmp_path / 'rebuild.sqlite')}
+    pipeline.sync_local(rebuilt)
+    assert local_rows(rebuilt)[0]['abstract_state'] == 'complete'
+    assert local_rows(rebuilt)[0]['abstract'] == attested
+
+
+def test_recovery_keeps_newly_staged_records(config, tmp_path, monkeypatch):
+    first = export_file(tmp_path, [record(abstract='字' * 1000 + '...')])
+    shards.stage_batch(config, first, SHARD, '1-1', expected_total=2)
+    pipeline.sync_local(config)
+    patch = tmp_path / 'patch.json'
+    patch.write_text(json.dumps(dict(paper_id=1, abstract='已补全。', abstract_state='complete')))
+    original = shards.write
+    monkeypatch.setattr(shards, 'write', lambda *args: (_ for _ in ()).throw(OSError('injected')))
+    with pytest.raises(OSError):
+        pipeline.enrich_local(config, patch)
+    monkeypatch.setattr(shards, 'write', original)
+    second = export_file(tmp_path, [record(2)])
+    shards.stage_batch(config, second, SHARD, '2-2')
+    pipeline.sync_local(config)
+    rows = local_rows(config)
+    assert len(rows) == 2
+    assert rows[0]['abstract'] == '已补全。'
+    assert len(shards.read(config, SHARD)['records']) == 2
+    assert pipeline.sync_local(config)['skipped'] == 1
+
+
+def test_enrich_requires_synced_source_before_commit(config, tmp_path):
+    source = export_file(tmp_path, [record()])
+    shards.stage_batch(config, source, SHARD, '1-1', expected_total=2)
+    pipeline.sync_local(config)
+    second = export_file(tmp_path, [record(2)])
+    shards.stage_batch(config, second, SHARD, '2-2')
+    patch = tmp_path / 'patch.json'
+    patch.write_text(json.dumps(dict(paper_id=1, major='待补充')))
+    with pytest.raises(ValueError, match='enrich_requires_sync'):
+        pipeline.enrich_local(config, patch)
+    assert local_rows(config)[0]['major'] is None
+    pipeline.sync_local(config)
+    pipeline.enrich_local(config, patch)
+    assert local_rows(config)[0]['major'] == '待补充'
+
+
+def test_writeback_uses_one_canonical_id_across_shards(config, tmp_path):
+    source = export_file(tmp_path, [record(doi=DOI)])
+    shards.stage_batch(config, source, SHARD, '1-1', expected_total=1)
+    second = 'CDFD/UNIT/ghnsu/2026'
+    source = export_file(tmp_path, [record(kns_filename='102600001.nh')])
+    shards.stage_batch(config, source, second, '1-1', expected_total=1)
+    pipeline.sync_local(config)
+    canonical = local_rows(config)[0]['cnki_id']
+    assert shards.read(config, SHARD)['records'][0]['cnki_id'] == canonical
+    assert shards.read(config, second)['records'][0]['cnki_id'] == canonical
+
+
+def test_slug_identifier_extracts_unit_without_full_doi():
+    item = model.normalize(record(cnki_id='CDFD:d.cnki.ghnsu.2026.000131'),
+                           source='jsonl', raw_ref='test', raw_hash='test')
+    assert item['unit_code'] == 'ghnsu'
+    assert item['doi_slug'] == 'd.cnki.ghnsu.2026.000131'
+    assert item['kns_filename'] is None
+
+
+def test_legacy_sqlite_backfill_and_identity_guard(config):
+    db = index.open_index(config['index_path'])
+    index.bind_index(db, config['database_id'])
+    legacy = dict(cnki_id='CDFD:legacy.nh', db_code='CDFD', filename='legacy.nh',
+                  degree='doctoral', title='旧索引', abstract='字' * 1000 + '...', degree_year=2026)
+    with db:
+        db.execute('INSERT INTO documents(id,cnki_id,db_code,filename,degree,title,document,content_hash) '
+                   'VALUES (1,?,?,?,?,?,?,?)', ('CDFD:legacy.nh', 'CDFD', 'legacy.nh', 'doctoral',
+                                              '旧索引', json.dumps(legacy), 'old'))
+    db.close()
+    row = local_rows(config)[0]
+    assert row['dedup_fingerprint'] and row['abstract_state'] == 'preview'
+    assert ('kns_filename', 'legacy.nh') in {
+        (a['alias_kind'], a['alias_value']) for a in local_rows(config, 'paper_aliases')}
+    with pytest.raises(ValueError, match='another database'):
+        LocalStore({**config, 'database_id': 'wrong-identity'})
+    assert local_rows(config)[0]['id'] == 1
+
+
+def test_empty_export_is_explicit_failure(config, tmp_path):
+    path = tmp_path / 'empty.txt'
+    path.write_text('RT Dissertation/Thesis\nYR 2026\n')
+    with pytest.raises(ValueError, match='empty_export'):
+        pipeline.import_local(config, path)
+
+
+def test_large_shard_alias_merge():
+    records = []
+    merger = shards.RecordMerger(records)
+    for n in range(6000):
+        doc = model.normalize(record(n), source='jsonl', raw_ref='test', raw_hash=str(n))['document']
+        merger.add(doc)
+    old = records[5999]['cnki_id']
+    richer = model.normalize(record(5999, doi=DOI), source='jsonl', raw_ref='test', raw_hash='new')['document']
+    merger.add(richer)
+    assert len(records) == 6000
+    assert records[5999]['cnki_id'] == old and records[5999]['doi'] == DOI

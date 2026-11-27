@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -8,7 +9,7 @@ from pathlib import Path
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import FileResponse, JSONResponse
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 from .auth import Accounts
@@ -34,8 +35,9 @@ def response(value, status=200):
 class SiteDirectory:
     """Paper identities and cached-PDF routes of this deployment, for favorites and their archives."""
 
-    def __init__(self, config, resources, arxiv_catalog):
+    def __init__(self, config, resources, arxiv_catalog, cnki_catalog=None):
         self.config, self.resources, self.catalog = config, resources, arxiv_catalog
+        self.cnki_catalog = cnki_catalog
 
     def ieee(self, numbers):
         numbers = [n for n in dict.fromkeys(numbers) if re.fullmatch(r'[0-9]{1,64}', n)]
@@ -55,7 +57,12 @@ class SiteDirectory:
     def arxiv(self, paper_id):
         return self.catalog.paper(paper_id=paper_id) if self.catalog else None
 
+    def cnki(self, paper_id):
+        return self.cnki_catalog.paper(paper_id=paper_id) if self.cnki_catalog else None
+
     def pdf_route(self, source, paper_id, version):
+        if source == 'cnki':
+            return f'/api/cnki/papers/{paper_id}/files/pdf' if self.cnki_catalog else None
         if source == 'arxiv':
             return f'/api/arxiv/papers/{paper_id}/versions/{version}/files/pdf' if self.catalog else None
         item = {'number': paper_id}
@@ -147,7 +154,7 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
                     return response({'error': 'administrator_required'}, 403)
                 if user and not machine and request.method in ('POST', 'PUT', 'PATCH', 'DELETE') and not secrets.compare_digest(request.headers.get('x-csrf-token', ''), user['csrf']):
                     return response({'error': 'csrf_rejected'}, 403)
-                if path in ('/api/papers', '/api/agent/v1/papers'):
+                if path in ('/api/papers', '/api/agent/v1/papers', '/api/search/unified', '/api/agent/v1/search', '/api/arxiv/papers', '/api/cnki/papers'):
                     key = ('ip', request.client.host if request.client else 'unknown') if public_reader or agent_request else ('account', user['username'])
                     if not search_limit.allow(key):
                         return response({'error': 'rate_limited'}, 429)
@@ -353,6 +360,9 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
     def shell(request):
         if not (static / 'index.html').exists():
             return response({'error': 'frontend_not_built'}, 503)
+        if interface == 'reader' and os.environ.get('CIRDC_CNKI_READER_CONFIG'):
+            page = (static / 'index.html').read_text().replace('</head>', '<meta name="cirdc-cnki" content="enabled"></head>')
+            return HTMLResponse(page, headers={'Cache-Control': 'no-store'})
         return FileResponse(static / 'index.html', headers={'Cache-Control': 'no-store'})
 
     def health(request):
@@ -380,6 +390,12 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
         from .arxiv import configured_catalog, routes as arxiv_routes
         arxiv_catalog = configured_catalog()
         routes += arxiv_routes(arxiv_catalog)
+        from .cnki import Catalog as CnkiCatalog, routes as cnki_routes
+        cnki_profile = os.environ.get('CIRDC_CNKI_READER_CONFIG')
+        cnki_catalog = CnkiCatalog(cnki_profile) if cnki_profile else None
+        routes += cnki_routes(cnki_catalog)
+        from .cnki_agent import routes as cnki_agent_routes
+        routes += cnki_agent_routes(cnki_catalog)
 
         def ieee_query(params):
             if params.get('field') == 'body':
@@ -399,7 +415,7 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
         def unified_papers(request):
             from .unified_search import UnifiedSearchUnavailable, unified_search
             try:
-                value = unified_search(dict(request.query_params), ieee_search=ieee_query, arxiv_catalog=arxiv_catalog)
+                value = unified_search(dict(request.query_params), ieee_search=ieee_query, arxiv_catalog=arxiv_catalog, cnki_catalog=cnki_catalog)
                 return response(value)
             except (ValueError, TypeError):
                 return response({'error': 'invalid_query', 'message': '查询参数无效，请检查搜索词、来源、年份或翻页链接。'}, 422)
@@ -409,7 +425,7 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
         routes.append(Route('/api/search/unified', unified_papers))
         routes += resources.routes()
         from .personal import Archives, Personal, routes as personal_routes
-        personal = Personal(accounts, SiteDirectory(config, resources, arxiv_catalog))
+        personal = Personal(accounts, SiteDirectory(config, resources, arxiv_catalog, cnki_catalog))
         routes += personal_routes(personal, Archives(personal, lambda: app), response, body)
         from .agent import AgentAPI
         agent_api = AgentAPI(resources, papers, paper, unified=unified_papers)
@@ -515,6 +531,7 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
         routes.append(Route('/authors/{source}/{author_id}', shell))
         routes.append(Route('/developers/ai', shell))
         routes.append(Route('/arxiv/papers/{paper_id:int}', shell))
+        routes.append(Route('/cnki/papers/{paper_id:int}', shell))
     if interface == 'admin':
         routes.append(Route('/admin/', shell))
     app = Starlette(routes=routes, lifespan=research_mcp.lifespan if research_mcp else None)

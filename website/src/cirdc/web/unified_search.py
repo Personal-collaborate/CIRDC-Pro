@@ -1,15 +1,18 @@
-"""Unified IEEE + arXiv search with deterministic RRF/chronological merging."""
+"""Unified IEEE, arXiv and optional CNKI search with deterministic RRF/chronological merging."""
 
 from __future__ import annotations
 
 import base64
 import hashlib
 import json
+import re
+
+import pymysql
 import sqlite3
 from typing import Any, Callable
 
-VALID_SOURCES = ('ieee', 'arxiv')
-VALID_FIELDS = ('all', 'title', 'authors', 'abstract', 'keywords', 'body', 'categories')
+VALID_SOURCES = ('ieee', 'arxiv', 'cnki')
+VALID_FIELDS = ('all', 'title', 'authors', 'abstract', 'keywords', 'body', 'categories', 'advisor', 'institution', 'major', 'clc')
 IEEE_FIELDS = {'all', 'title', 'authors', 'abstract', 'keywords', 'body'}
 ARXIV_FIELDS = {'all', 'title', 'authors', 'abstract', 'categories'}
 VALID_SORTS = ('relevance', 'year')
@@ -19,6 +22,8 @@ VALID_TOTALS = ('', 'include', 'defer', 'only')
 VALID_TOP_K = {10, 20, 50, 100}
 IEEE_FILTER_KEYS = ('venue', 'venue_any', 'venue_tags', 'kind', 'publication', 'author_id', 'author_source',
                     'author_unidentified', 'abstract_state', 'keywords_state')
+CNKI_FIELDS = {'all', 'title', 'authors', 'abstract', 'keywords', 'advisor', 'institution', 'major', 'clc'}
+CNKI_FILTER_KEYS = ('degree', 'institution', 'advisor', 'major', 'clc', 'has_fulltext')
 RRF_K = 60
 
 
@@ -72,6 +77,7 @@ def _fingerprint(params: dict[str, Any], selected_sources: list[str], field: str
         'category': str(params.get('category') or ''),
         'include_dates': str(params.get('include_dates', '1')),
         **{name: str(params.get(name) or '') for name in IEEE_FILTER_KEYS},
+        **({'cnki': {name: str(params.get(name) or '') for name in CNKI_FILTER_KEYS}} if 'cnki' in selected_sources else {}),
     }
     return hashlib.sha256(json.dumps(key, sort_keys=True).encode('utf-8')).hexdigest()[:24]
 
@@ -91,6 +97,8 @@ def _chronological_key(source: str, item: dict[str, Any]) -> tuple[int, str, int
         date_key = submitted[:10] if len(submitted) >= 10 else f'{year:04d}-00-00'
         tie_id = str(item.get('arxiv_id') or item.get('paper_id') or '')
         source_tie = 0
+    elif source == 'cnki':
+        return (year, f'{year:04d}-00-00', -1, str(item.get('paper_id') or '').zfill(20))
     else:
         # IEEE records have publication year and order_number; keep deterministic order within a year.
         order_num = str(item.get('order_number') or '')
@@ -225,14 +233,43 @@ def _fetch_arxiv_window(
     }
 
 
+def _english_concepts(query: str) -> str:
+    """Translate known Chinese IC concepts for the English indexes in a mixed query."""
+    from .cnki import CONCEPTS
+    translations = {form: next((f for f in concept['forms'] if f.isascii()), form)
+                    for concept in CONCEPTS for form in concept['forms'] if not form.isascii()}
+    # Quoted text is literal. Longest phrases win over their shorter concepts.
+    pattern = re.compile(r'"[^"]*"|“[^”]*”|' + '|'.join(re.escape(f) for f in sorted(translations, key=len, reverse=True)))
+    return pattern.sub(lambda m: translations.get(m[0], m[0]), query)
+
+
+def _fetch_cnki_window(catalog, params, query, field, sort, view, top_k, terms, low, high, totals_mode, cursor, skip, need):
+    if high is not None and high < 1950:
+        return {'entries': [], 'total': None if totals_mode == 'defer' else 0, 'total_exact': True, 'has_more': False}
+    def search(values):
+        return catalog.search(query, limit=int(values['limit']), cursor=values.get('cursor'),
+            field='author' if field == 'authors' else field, sort=sort, view='top' if view == 'top' else '',
+            k=str(top_k), terms=terms, year_from=str(max(low, 1950)) if low is not None else '',
+            year_to=str(high) if high is not None else '',
+            totals='' if values['totals'] == 'include' else values['totals'],
+            **{key: str(params.get(key) or '') for key in CNKI_FILTER_KEYS})
+    # Native cursor plus an intra-page position preserves the catalog's query signature.
+    return _fetch_ieee_window(search, {}, cursor, skip, need, totals_mode)
+
+
 def unified_search(
     params: dict[str, Any],
     *,
     ieee_search: Callable[[dict[str, Any]], dict[str, Any]],
     arxiv_catalog: Any | None,
+    cnki_catalog: Any | None = None,
 ) -> dict[str, Any]:
-    """Execute a unified search across selected IEEE and arXiv sources."""
-    selected = parse_sources(params.get('sources'))
+    """Execute a unified search across the selected configured catalogs."""
+    selected = parse_sources(params.get('sources') or params.get('source'))
+    if not params.get('sources') and not params.get('source') and cnki_catalog is not None:
+        selected.append('cnki')
+    if cnki_catalog is None:
+        selected = [name for name in selected if name != 'cnki'] or ['ieee', 'arxiv']
     query = str(params.get('q') or '').strip()
     field = str(params.get('field') or 'all').strip().lower()
     if field not in VALID_FIELDS:
@@ -295,6 +332,7 @@ def unified_search(
         raise ValueError('invalid_year_range')
 
     category = str(params.get('category') or '').strip()
+    english_query = _english_concepts(query) if 'cnki' in selected and field in {'all', 'title', 'abstract', 'keywords'} and terms != 'exact' else query
     fingerprint = _fingerprint(params, selected, field, sort, normalized_view, top_k)
 
     cursor_state: dict[str, Any] = {
@@ -302,6 +340,7 @@ def unified_search(
         'ieee_skip': 0,
         'ieee_consumed': 0,
         'ieee_done': False,
+        'cnki_cursor': None, 'cnki_skip': 0, 'cnki_consumed': 0, 'cnki_done': False,
         'arxiv_offset': 0,
         'arxiv_consumed': 0,
         'arxiv_done': False,
@@ -314,11 +353,13 @@ def unified_search(
             'ieee_skip': int(decoded.get('is', 0)),
             'ieee_consumed': int(decoded.get('in', 0)),
             'ieee_done': bool(decoded.get('id', False)),
+            'cnki_cursor': decoded.get('cc'), 'cnki_skip': int(decoded.get('cs', 0)),
+            'cnki_consumed': int(decoded.get('cn', 0)), 'cnki_done': bool(decoded.get('cd', False)),
             'arxiv_offset': int(decoded.get('ao', 0)),
             'arxiv_consumed': int(decoded.get('an', 0)),
             'arxiv_done': bool(decoded.get('ad', False)),
         })
-        if cursor_state['ieee_skip'] < 0 or cursor_state['arxiv_offset'] < 0:
+        if any(cursor_state[key] < 0 for key in ('ieee_skip', 'arxiv_offset', 'cnki_skip', 'cnki_consumed', 'ieee_consumed', 'arxiv_consumed')):
             raise ValueError('invalid_cursor')
 
     source_notes: list[dict[str, str]] = []
@@ -326,6 +367,14 @@ def unified_search(
         'ieee': {'enabled': True, 'selected': 'ieee' in selected, 'status': 'not_selected', 'total': None, 'total_exact': False},
         'arxiv': {'enabled': arxiv_catalog is not None, 'selected': 'arxiv' in selected, 'status': 'not_selected', 'total': None, 'total_exact': False},
     }
+
+    if cnki_catalog is not None:
+        sources_info['cnki'] = {'enabled': True, 'selected': 'cnki' in selected, 'status': 'not_selected', 'total': None, 'total_exact': False}
+    run_cnki = 'cnki' in selected
+    if run_cnki and field not in CNKI_FIELDS:
+        run_cnki = False
+        sources_info['cnki']['status'] = 'skipped_field'
+        source_notes.append({'source': 'cnki', 'code': 'field_not_supported', 'field': field})
 
     run_ieee = 'ieee' in selected
     run_arxiv = 'arxiv' in selected
@@ -357,7 +406,7 @@ def unified_search(
         else:
             attempted += 1
             ieee_params: dict[str, Any] = {
-                'q': query,
+                'q': english_query,
                 'field': field,
                 'sort': sort,
                 'view': normalized_view,
@@ -405,7 +454,7 @@ def unified_search(
                 try:
                     arxiv_window = _fetch_arxiv_window(
                         arxiv_catalog,
-                        query=query,
+                        query=english_query,
                         field=field,
                         sort=sort,
                         view=normalized_view,
@@ -430,89 +479,70 @@ def unified_search(
                     errors['arxiv'] = 'search_busy'
                     sources_info['arxiv'].update({'status': 'error', 'error': 'search_busy', 'total': None, 'total_exact': False})
 
+    cnki_window = None
+    if run_cnki:
+        if cursor_state['cnki_done'] and totals_mode != 'only':
+            done_total = None if totals_mode == 'defer' else cursor_state['cnki_consumed']
+            cnki_window = {'entries': [], 'total': done_total, 'total_exact': done_total is not None, 'has_more': False}
+        else:
+            attempted += 1
+            try:
+                cnki_window = _fetch_cnki_window(cnki_catalog, params, query, field, sort, normalized_view, top_k,
+                    terms, low, high, totals_mode, cursor_state['cnki_cursor'], cursor_state['cnki_skip'], limit)
+            except (sqlite3.Error, OSError, RuntimeError, pymysql.MySQLError):
+                errors['cnki'] = 'search_busy'
+                sources_info['cnki'].update({'status': 'error', 'error': 'search_busy'})
+        if cnki_window is not None:
+            sources_info['cnki'].update({'status': 'ok', 'total': cnki_window['total'], 'total_exact': bool(cnki_window['total_exact'])})
+
     if attempted > 0 and len(errors) == attempted:
         raise UnifiedSearchUnavailable('all_sources_unavailable')
 
-    ieee_entries = ieee_window['entries'] if ieee_window else []
-    arxiv_entries = arxiv_window['entries'] if arxiv_window else []
-
+    windows = {'ieee': ieee_window, 'arxiv': arxiv_window, 'cnki': cnki_window}
+    entries = {name: (window or {}).get('entries', []) for name, window in windows.items()}
+    positions = dict.fromkeys(windows, 0)
+    consumed = {name: cursor_state[name + '_consumed'] for name in windows}
+    done = {name: cursor_state[name + '_done'] or windows[name] is None for name in windows}
+    boundaries = {'ieee': (cursor_state['ieee_cursor'], cursor_state['ieee_skip']),
+                  'cnki': (cursor_state['cnki_cursor'], cursor_state['cnki_skip'])}
+    arxiv_offset = cursor_state['arxiv_offset']
     merged_items: list[dict[str, Any]] = []
-    i_idx = 0
-    a_idx = 0
-    next_ieee_cursor = cursor_state['ieee_cursor']
-    next_ieee_skip = cursor_state['ieee_skip']
-    next_ieee_done = cursor_state['ieee_done'] or (ieee_window is None)
-    next_arxiv_offset = cursor_state['arxiv_offset']
-    next_arxiv_done = cursor_state['arxiv_done'] or (arxiv_window is None)
-
     use_rrf = sort == 'relevance' and bool(query)
-
     if totals_mode != 'only':
-        while len(merged_items) < limit and (i_idx < len(ieee_entries) or a_idx < len(arxiv_entries)):
-            choose_ieee = False
-            if i_idx < len(ieee_entries) and a_idx >= len(arxiv_entries):
-                choose_ieee = True
-            elif a_idx < len(arxiv_entries) and i_idx >= len(ieee_entries):
-                choose_ieee = False
+        while len(merged_items) < limit:
+            candidates = [name for name in windows if positions[name] < len(entries[name])]
+            if not candidates:
+                break
+            def rank(name):
+                item = entries[name][positions[name]][0]
+                if use_rrf:
+                    return (1.0 / (RRF_K + consumed[name] + positions[name] + 1), _item_year(item),
+                            {'ieee': 1, 'arxiv': 0, 'cnki': -1}[name])
+                return _chronological_key(name, item)
+            name = max(candidates, key=rank)
+            entry = entries[name][positions[name]]
+            item = {**entry[0], 'source': name}
+            if use_rrf:
+                item['rrf_rank'] = consumed[name] + positions[name] + 1
+            merged_items.append(item)
+            positions[name] += 1
+            if name == 'arxiv':
+                arxiv_offset = entry[1]
             else:
-                ieee_item = ieee_entries[i_idx][0]
-                arxiv_item = arxiv_entries[a_idx][0]
-                if use_rrf:
-                    ieee_rank = cursor_state['ieee_consumed'] + i_idx + 1
-                    arxiv_rank = cursor_state['arxiv_consumed'] + a_idx + 1
-                    ieee_score = 1.0 / (RRF_K + ieee_rank)
-                    arxiv_score = 1.0 / (RRF_K + arxiv_rank)
-                    if ieee_score != arxiv_score:
-                        choose_ieee = ieee_score > arxiv_score
-                    else:
-                        choose_ieee = (_item_year(ieee_item), 1) >= (_item_year(arxiv_item), 0)
-                else:
-                    choose_ieee = _chronological_key('ieee', ieee_item) >= _chronological_key('arxiv', arxiv_item)
-
-            if choose_ieee:
-                raw_item, next_ieee_cursor, next_ieee_skip, next_ieee_done = ieee_entries[i_idx]
-                item = {**raw_item, 'source': 'ieee'}
-                if use_rrf:
-                    item['rrf_rank'] = cursor_state['ieee_consumed'] + i_idx + 1
-                merged_items.append(item)
-                i_idx += 1
-            else:
-                raw_item, next_arxiv_offset = arxiv_entries[a_idx]
-                item = {**raw_item, 'source': 'arxiv'}
-                if use_rrf:
-                    item['rrf_rank'] = cursor_state['arxiv_consumed'] + a_idx + 1
-                merged_items.append(item)
-                a_idx += 1
-
-    if ieee_window is not None:
-        if i_idx == len(ieee_entries) and not ieee_window['has_more']:
-            next_ieee_done = True
-        elif i_idx < len(ieee_entries):
-            next_ieee_done = False
-
-    if arxiv_window is not None:
-        if a_idx == len(arxiv_entries) and not arxiv_window['has_more']:
-            next_arxiv_done = True
-        elif a_idx < len(arxiv_entries):
-            next_arxiv_done = False
-
-    has_more = normalized_view != 'top' and totals_mode != 'only' and (
-        (run_ieee and 'ieee' not in errors and not next_ieee_done)
-        or (run_arxiv and 'arxiv' not in errors and not next_arxiv_done)
-    )
-
-    next_cursor = None
-    if has_more:
-        next_cursor = _encode_cursor({
-            'q': fingerprint,
-            'ic': next_ieee_cursor,
-            'is': next_ieee_skip,
-            'in': cursor_state['ieee_consumed'] + i_idx,
-            'id': next_ieee_done,
-            'ao': next_arxiv_offset,
-            'an': cursor_state['arxiv_consumed'] + a_idx,
-            'ad': next_arxiv_done,
-        })
+                boundaries[name] = entry[1:3]
+                done[name] = entry[3]
+    for name, window in windows.items():
+        if window is not None:
+            done[name] = positions[name] == len(entries[name]) and not window['has_more']
+    has_more = normalized_view != 'top' and totals_mode != 'only' and any(
+        name in selected and name not in errors and not done[name] for name in windows)
+    next_cursor = _encode_cursor({
+        'q': fingerprint, 'ic': boundaries['ieee'][0], 'is': boundaries['ieee'][1],
+        'in': consumed['ieee'] + positions['ieee'], 'id': done['ieee'],
+        'ao': arxiv_offset, 'an': consumed['arxiv'] + positions['arxiv'], 'ad': done['arxiv'],
+        'cc': boundaries['cnki'][0], 'cs': boundaries['cnki'][1],
+        'cn': consumed['cnki'] + positions['cnki'], 'cd': done['cnki'],
+    }) if has_more else None
 
     active_ok_totals = [
         info['total']
@@ -527,7 +557,7 @@ def unified_search(
         combined_total = sum(int(t) for t in active_ok_totals)
         total_exact = all(info['total_exact'] for info in sources_info.values() if info['status'] == 'ok')
 
-    explanation = (ieee_window or {}).get('query') or (arxiv_window or {}).get('query')
+    explanation = (ieee_window or {}).get('query') or (arxiv_window or {}).get('query') or (cnki_window or {}).get('query')
     fulltext = (ieee_window or {}).get('fulltext')
 
     return {

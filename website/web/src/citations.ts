@@ -5,7 +5,8 @@ export type CitationRecord = {
  publicationTitle?: string; publicationYear?: string | number; publicationDate?: string;
  volume?: string | number; issue?: string | number; startPage?: string | number;
  endPage?: string | number; doi?: string; publisher?: string;
- source?:'ieee'|'arxiv';sourceId?:string;sourceVersion?:number;
+ source?:'ieee'|'arxiv'|'cnki';sourceId?:string;sourceVersion?:number;
+ degree?:'doctoral'|'master'|'unknown';institution?:string;advisors?:string[];major?:string;cnkiUrl?:string;
 };
 
 const entities: Record<string, string> = {amp:'&',lt:'<',gt:'>',quot:'"',apos:"'",nbsp:' ',mu:'μ',micro:'µ',deg:'°',times:'×',minus:'−',plusmn:'±',alpha:'α',beta:'β',gamma:'γ',Delta:'Δ',Omega:'Ω',pi:'π',sigma:'σ'};
@@ -63,46 +64,62 @@ export function buildCitations(record: CitationRecord,number: string,accessed=lo
  const candidate=citationText(record.doi).replace(/^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*)/i,'');
  const doi=/^10\.\d+\/\S+$/.test(candidate)?candidate:'';
  const arxiv=record.source==='arxiv';
+ const cnki=record.source==='cnki';
  if(arxiv&&(!/^(?:\d{4}\.\d{4,5}|[a-z][a-z.-]+\/\d{7})$/.test(record.sourceId||'')||!Number.isInteger(record.sourceVersion)||Number(record.sourceVersion)<1))throw new Error('Invalid arXiv identity');
- const sourceId=arxiv?record.sourceId+'v'+record.sourceVersion:'';
- const url=arxiv?'https://arxiv.org/abs/'+sourceId:doi?'https://doi.org/'+doi:'https://ieeexplore.ieee.org/document/'+number;
+ const sourceId=arxiv?record.sourceId+'v'+record.sourceVersion:cnki?citationText(record.sourceId):'';
+ const safeCnkiUrl=cnki&&/^https:\/\/[a-z0-9.-]*cnki\.(?:net|com\.cn)\//i.test(citationText(record.cnkiUrl))?citationText(record.cnkiUrl):'';
+ const url=arxiv?'https://arxiv.org/abs/'+sourceId:cnki?safeCnkiUrl:doi?'https://doi.org/'+doi:'https://ieeexplore.ieee.org/document/'+number;
+ const institution=citationText(record.institution||record.publicationTitle);
  const missing: string[]=[];
- if(!title)missing.push('title');if(!authors.length)missing.push('authors');if(!publication)missing.push('publication');if(!year)missing.push('year');
+ if(!title)missing.push('title');if(!authors.length)missing.push('authors');if(cnki?!institution:!publication)missing.push('publication');if(!year)missing.push('year');
  if(early&&!citationText(record.publicationDate))missing.push('online_date');
 
- const bibType=conference?'inproceedings':/^(Journals|Magazines|Early Access Articles)$/i.test(kind)||early?'article':'misc';
+ const bibType=cnki?(record.degree==='doctoral'?'phdthesis':'mastersthesis'):conference?'inproceedings':/^(Journals|Magazines|Early Access Articles)$/i.test(kind)||early?'article':'misc';
  const fields: [string,string][]=[];
  if(authors.length)fields.push(['author',authors.map(author=>author.first&&author.last?tex(author.last)+', '+tex(author.first):'{'+tex(author.full)+'}').join(' and ')]);
  if(title)fields.push(['title','{'+tex(title)+'}']);
- if(publication)fields.push([conference?'booktitle':bibType==='article'?'journal':'howpublished',tex(publication)]);
- if(year)fields.push(['year',year]);if(volume)fields.push(['volume',tex(volume)]);if(issue)fields.push(['number',tex(issue)]);
- if(pages)fields.push(['pages',tex(pages.replace('–','--'))]);
- if(conference&&citationText(record.publisher))fields.push(['publisher',tex(citationText(record.publisher))]);
- if(early)fields.push(['note','Early Access']);if(doi)fields.push(['doi',tex(doi)]);fields.push(['url',tex(url)]);
- if(arxiv){fields.push(['archivePrefix','arXiv'],['eprint',sourceId]);}
- const citeKey=arxiv?'arxiv'+sourceId.replace(/[^a-zA-Z0-9]/g,'_'):'ieee'+number;
+ if(cnki){
+  if(institution)fields.push(['school','{'+tex(institution)+'}']);
+  if(year)fields.push(['year',year]);
+  const noteParts=[record.advisors?.length?'导师: '+record.advisors.join(', '):'',citationText(record.major)].filter(Boolean);
+  if(noteParts.length)fields.push(['note','{'+tex(noteParts.join('; '))+'}']);
+  if(doi)fields.push(['doi',tex(doi)]);
+  if(url)fields.push(['url',tex(url)]);
+ }else{
+  if(publication)fields.push([conference?'booktitle':bibType==='article'?'journal':'howpublished',tex(publication)]);
+  if(year)fields.push(['year',year]);if(volume)fields.push(['volume',tex(volume)]);if(issue)fields.push(['number',tex(issue)]);
+  if(pages)fields.push(['pages',tex(pages.replace('–','--'))]);
+  if(conference&&citationText(record.publisher))fields.push(['publisher',tex(citationText(record.publisher))]);
+  if(early)fields.push(['note','Early Access']);if(doi)fields.push(['doi',tex(doi)]);fields.push(['url',tex(url)]);
+  if(arxiv){fields.push(['archivePrefix','arXiv'],['eprint',sourceId]);}
+ }
+ const citeKey=arxiv?'arxiv'+sourceId.replace(/[^a-zA-Z0-9]/g,'_'):cnki?'cnki'+(sourceId||number).replace(/[^a-zA-Z0-9]/g,'_'):'ieee'+number;
  const bibtex=`@${bibType}{${citeKey},\n`+fields.map(([key,value])=>`  ${key} = {${value}}`).join(',\n')+'\n}';
 
  const ieeeNames=authors.map(author=>author.first&&author.last?initials(author.first)+' '+author.last:author.full);
  const ieeeAuthors=ieeeNames.length>6?ieeeNames[0]+' et al.':ieeeNames.length>1?ieeeNames.slice(0,-1).join(', ')+(ieeeNames.length>2?', and ':' and ')+ieeeNames.at(-1):ieeeNames[0]||'';
- const ieeeParts=[publication?(conference?'in ':'')+publication:''];
- if(early)ieeeParts.push('early access');
- if(volume)ieeeParts.push('vol. '+volume);if(issue)ieeeParts.push('no. '+issue);
- if(pages)ieeeParts.push((start===end||!end?'p. ':'pp. ')+pages);
- const date=early?earlyDate(record.publicationDate,year):conference?year:citationText(record.publicationDate)||year;
- if(date)ieeeParts.push(date);
- const ieee=(ieeeAuthors?ieeeAuthors+', ':'')+(title?'“'+title+',” ':'')+ieeeParts.filter(Boolean).join(', ')+(doi?', doi: '+doi+'.':'. [Online]. Available: '+url);
+ const ieeeParts=cnki?[record.degree==='doctoral'?'Ph.D. dissertation':record.degree==='master'?'M.S. thesis':'Dissertation/Thesis',institution,year]:[publication?(conference?'in ':'')+publication:''];
+ if(!cnki){
+  if(early)ieeeParts.push('early access');
+  if(volume)ieeeParts.push('vol. '+volume);if(issue)ieeeParts.push('no. '+issue);
+  if(pages)ieeeParts.push((start===end||!end?'p. ':'pp. ')+pages);
+  const date=early?earlyDate(record.publicationDate,year):conference?year:citationText(record.publicationDate)||year;
+  if(date)ieeeParts.push(date);
+ }
+ const ieee=(ieeeAuthors?ieeeAuthors+', ':'')+(title?'“'+title+',” ':'')+ieeeParts.filter(Boolean).join(', ')+(doi?', doi: '+doi+'.':url?'. [Online]. Available: '+url:'.');
 
  const gbtNames=authors.slice(0,3).map(author=>author.first&&author.last?author.last.toUpperCase()+' '+initials(author.first).replace(/[.-]/g,' ').replace(/\s+/g,' ').trim():author.full);
  if(authors.length>3)gbtNames.push('et al.');
  let gbt=gbtNames.length?gbtNames.join(', ')+'. ':'';
  if(title)gbt+=title;
- gbt+=arxiv?'[EB/OL]. ':conference?'[C]//':early?'[J/OL]. ':'[J]. ';
- gbt+=publication;
- if(year)gbt+=(publication?', ':'')+year;
- if(volume)gbt+=', '+volume;if(issue)gbt+='('+issue+')';if(pages)gbt+=': '+pages;
- if(early&&/^\d{4}-\d{2}-\d{2}$/.test(accessed))gbt+='['+accessed+']';
+ gbt+=cnki?'[D]. ':arxiv?'[EB/OL]. ':conference?'[C]//':early?'[J/OL]. ':'[J]. ';
+ gbt+=cnki?institution:publication;
+ if(year)gbt+=((cnki?institution:publication)?', ':'')+year;
+ if(!cnki){
+  if(volume)gbt+=', '+volume;if(issue)gbt+='('+issue+')';if(pages)gbt+=': '+pages;
+  if(early&&/^\d{4}-\d{2}-\d{2}$/.test(accessed))gbt+='['+accessed+']';
+ }
  gbt+='.';
- if(doi)gbt+=' DOI: '+doi+'.';else if(arxiv||early||!publication)gbt+=' '+url;
+ if(doi)gbt+=' DOI: '+doi+'.';else if((arxiv||early||!publication)&&!cnki&&url)gbt+=' '+url;
  return {values:{bibtex,ieee,gbt2025:gbt},missing,earlyAccess:early,unstructuredAuthors:authors.some(author=>!author.first||!author.last)};
 }

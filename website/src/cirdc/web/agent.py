@@ -190,7 +190,7 @@ class AgentAPI:
                     support[kind] = {'enabled': False, 'reason': 'provider_unavailable'}
             return support
         return answer({'authentication': 'none', 'resources': await self.reads.call(describe),
-                       'sources': {'ieee': {'enabled':True,'api_base':PREFIX},
+                       'sources': {**({'cnki': {'enabled': True, 'api_base': '/api/cnki', 'read_only': True}} if __import__('os').environ.get('CIRDC_CNKI_READER_CONFIG') else {}), 'ieee': {'enabled':True,'api_base':PREFIX},
                                    'arxiv': {'enabled': bool(__import__('os').environ.get('CIRDC_ARXIV_READER_CONFIG')),
                                              'api_base':'/api/arxiv','versioned':True,
                                              'resources_enabled':any(getattr(p,'identifier',None)=='arxiv-resources' for p in getattr(self.resources,'providers',[]))}},
@@ -226,7 +226,9 @@ class AgentAPI:
         for item in value.get('items', []):
             item.pop('resources', None)
             item.pop('resource_notice', None)
-            if item.get('source') == 'arxiv' and item.get('paper_id') is not None:
+            if item.get('source') == 'cnki' and item.get('paper_id') is not None:
+                item['detail_url'] = '/api/cnki/papers/' + str(item['paper_id'])
+            elif item.get('source') == 'arxiv' and item.get('paper_id') is not None:
                 item['detail_url'] = '/api/arxiv/papers/' + str(item['paper_id'])
             elif item.get('number') is not None:
                 item['detail_url'] = PREFIX + '/papers/' + str(item['number'])

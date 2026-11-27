@@ -3,7 +3,7 @@ import {api} from './api';
 import {accountState,signInHref} from './account';
 
 /** Favorite identity: IEEE by article number; arXiv by internal ID and a pinned version ('latest' from lists). */
-export type FavoriteTarget={source:'ieee';paperId:string}|{source:'arxiv';paperId:string;version:number|'latest'};
+export type FavoriteTarget={source:'ieee'|'cnki';paperId:string}|{source:'arxiv';paperId:string;version:number|'latest'};
 export type FavoriteState={id:number|null;versions?:Record<string,number>};
 const known=new Map<string,FavoriteState>(),listeners=new Set<()=>void>();
 let revision=0;
@@ -46,7 +46,7 @@ export async function toggleFavorite(target:FavoriteTarget){
    known.set(existing,{id:entry.id!==null&&ids.includes(entry.id)?(versions&&Object.values(versions)[0])??null:entry.id,...(versions?{versions}:{})});
   }
  }else{
-  const item=target.source==='arxiv'?{source:'arxiv',paper_id:target.paperId,version:target.version}:{source:'ieee',paper_id:target.paperId};
+  const item=target.source==='arxiv'?{source:'arxiv',paper_id:target.paperId,version:target.version}:{source:target.source,paper_id:target.paperId};
   const value=await api('/api/me/favorites','POST',{items:[item]});
   for(const [saved,id] of Object.entries(value.items as Record<string,number>)){
    known.set(saved,{id});

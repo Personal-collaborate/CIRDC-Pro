@@ -399,3 +399,7 @@ table above instead of treating every incomplete result as pending. PDF ready an
 confirmed institutional non-entitlement are normal terminal outcomes. Use
 wait_seconds=0 for submission bursts. Stable client_id and channel provide fair
 scheduling between API callers and browser users.
+
+## CNKI optional read-only catalog
+
+For thesis search, metadata, advisor lineage, cross-library references and pinned cached reading, see [CNKI access](cnki.md). CNKI never submits acquisition work. Omit unified `sources` to include configured catalogs, or explicitly select `cnki`.

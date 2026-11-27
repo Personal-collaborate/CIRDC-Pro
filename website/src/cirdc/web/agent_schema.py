@@ -56,6 +56,30 @@ def specification():
                                   '400': {'description': 'Invalid MCP message'},
                                   '413': {'description': 'Request body too large'}}}},
                 '/openapi.json': {'get': operation('openapi')}}}
+    spec['paths']['/search'] = {'get': operation('search_unified', [parameter(k) for k in (
+        'q', 'sources', 'field', 'sort', 'terms', 'venue', 'venue_any', 'category', 'cursor',
+        'degree', 'institution', 'advisor', 'major', 'clc', 'has_fulltext')]
+        + [parameter(k, 'integer') for k in ('limit', 'year_from', 'year_to')])}
+    if __import__('os').environ.get('CIRDC_CNKI_READER_CONFIG'):
+        paper_id = parameter('paper_id', 'integer', location='path', minimum=1)
+        cnki_paths = {
+            '/papers': operation('search_cnki', [parameter(k) for k in (
+                'q', 'field', 'sort', 'terms', 'degree', 'institution', 'advisor', 'major', 'clc',
+                'has_fulltext', 'cursor')] + [parameter(k, 'integer') for k in ('limit', 'year_from', 'year_to')]),
+            '/resolve': operation('resolve_cnki', [parameter('id')]),
+            '/advisors': operation('get_cnki_advisors', [parameter(k) for k in ('institution', 'q', 'degree')]
+                                   + [parameter('limit', 'integer')]),
+            '/papers/{paper_id}': operation('get_cnki_paper', [paper_id]),
+            '/papers/{paper_id}/references': operation('get_cnki_references', [paper_id, parameter('version'),
+                parameter('offset', 'integer'), parameter('limit', 'integer')]),
+            '/papers/{paper_id}/resources': operation('get_cnki_resources', [paper_id]),
+            '/papers/{paper_id}/content': operation('read_cnki_content', [paper_id, parameter('version'),
+                parameter('cursor'), parameter('format', enum=['markdown', 'text', 'html']),
+                parameter('limit', 'integer', minimum=1000, maximum=48000)]),
+        }
+        for path, get in cnki_paths.items():
+            get['servers'] = [{'url': '/'}]
+            spec['paths']['/api/cnki' + path] = {'get': get}
     string = {'type': 'string'}
     nullable_string = {'type': ['string', 'null']}
     integer = {'type': 'integer'}

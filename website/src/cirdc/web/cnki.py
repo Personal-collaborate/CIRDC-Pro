@@ -1,0 +1,618 @@
+"""Read-only website adapter for the independently maintained CNKI theses catalog."""
+import base64
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import time
+import unicodedata
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import pymysql
+from starlette.concurrency import run_in_threadpool
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+CNKI_HOSTS = {
+    "kns.cnki.net",
+    "link.cnki.net",
+    "chn.oversea.cnki.net",
+    "oversea.cnki.net",
+    "wap.cnki.net",
+    "www.cnki.net",
+    "cdmd.cnki.com.cn",
+}
+FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]{4,80}$")
+CNKI_ID_RE = re.compile(r"^(CDFD|CMFD|CDMD|CNKI):[A-Za-z0-9._-]{4,80}$")
+CJK_CHAR = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+SEGMENT = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+|[A-Za-z0-9]+(?:[._/-][A-Za-z0-9]+)*")
+QUOTED = re.compile(r'"([^"]+)"|“([^”]+)”|「([^」]+)」')
+SEARCH_FIELDS = ("all", "title", "author", "advisor", "institution", "major", "keywords", "abstract", "clc")
+
+CONCEPTS = [
+    {"id": "adc", "label": "ADC / 模数转换器", "forms": ["ADC", "模数转换器", "模拟数字转换器", "analog-to-digital converter"]},
+    {"id": "sar-adc", "label": "SAR ADC / 逐次逼近型模数转换器", "forms": ["SAR ADC", "逐次逼近型模数转换器", "逐次逼近模数转换器", "逐次逼近ADC", "逐次逼近型ADC"]},
+    {"id": "dac", "label": "DAC / 数模转换器", "forms": ["DAC", "数模转换器", "数字模拟转换器", "digital-to-analog converter"]},
+    {"id": "delta-sigma", "label": "ΔΣ / Sigma-Delta 调制器", "forms": ["Delta-Sigma", "Sigma-Delta", "delta sigma", "sigma delta"]},
+    {"id": "pll", "label": "PLL / 锁相环", "forms": ["PLL", "锁相环", "锁相环路", "phase-locked loop"]},
+    {"id": "adpll", "label": "ADPLL / 全数字锁相环", "forms": ["ADPLL", "全数字锁相环", "all-digital PLL"]},
+    {"id": "dll", "label": "DLL / 延迟锁相环", "forms": ["DLL", "延迟锁相环", "延时锁相环", "delay-locked loop"]},
+    {"id": "vco", "label": "VCO / 压控振荡器", "forms": ["VCO", "压控振荡器", "voltage-controlled oscillator"]},
+    {"id": "lna", "label": "LNA / 低噪声放大器", "forms": ["LNA", "低噪声放大器", "low-noise amplifier"]},
+    {"id": "pa", "label": "功率放大器 / Power Amplifier", "forms": ["功率放大器", "power amplifier"]},
+    {"id": "tia", "label": "TIA / 跨阻放大器", "forms": ["TIA", "跨阻放大器", "transimpedance amplifier"]},
+    {"id": "ldo", "label": "LDO / 低压差线性稳压器", "forms": ["LDO", "低压差线性稳压器", "低压差稳压器", "low-dropout regulator"]},
+    {"id": "opamp", "label": "运算放大器 / Op-Amp", "forms": ["运算放大器", "运放", "op-amp", "opamp", "operational amplifier"]},
+    {"id": "bandgap", "label": "带隙基准 / Bandgap Reference", "forms": ["带隙基准", "带隙基准源", "带隙电压基准", "bandgap reference"]},
+    {"id": "serdes", "label": "SerDes / 高速串行接口", "forms": ["SerDes", "高速串行接口", "高速串行收发器"]},
+    {"id": "cdr", "label": "CDR / 时钟数据恢复", "forms": ["CDR", "时钟数据恢复", "时钟与数据恢复", "clock and data recovery"]},
+    {"id": "tdc", "label": "TDC / 时间数字转换器", "forms": ["TDC", "时间数字转换器", "time-to-digital converter"]},
+    {"id": "cim", "label": "CIM / 存算一体", "forms": ["存算一体", "存内计算", "compute-in-memory", "computing-in-memory"]},
+    {"id": "sram", "label": "SRAM / 静态随机存储器", "forms": ["SRAM", "静态随机存储器", "静态存储器"]},
+    {"id": "dram", "label": "DRAM / 动态随机存储器", "forms": ["DRAM", "动态随机存储器", "动态存储器"]},
+    {"id": "cmos", "label": "CMOS", "forms": ["CMOS", "互补金属氧化物半导体"]},
+    {"id": "gan", "label": "GaN / 氮化镓", "forms": ["GaN", "氮化镓"]},
+    {"id": "sic", "label": "SiC / 碳化硅", "forms": ["SiC", "碳化硅"]},
+    {"id": "igzo", "label": "IGZO / 氧化铟镓锌", "forms": ["IGZO", "氧化铟镓锌"]},
+    {"id": "eda", "label": "EDA / 电子设计自动化", "forms": ["EDA", "电子设计自动化"]},
+    {"id": "fpga", "label": "FPGA / 现场可编程门阵列", "forms": ["FPGA", "现场可编程门阵列"]},
+    {"id": "ic", "label": "集成电路 / Integrated Circuit", "forms": ["集成电路", "integrated circuit"]},
+    {"id": "cryo-cmos", "label": "低温CMOS / Cryo-CMOS", "forms": ["低温CMOS", "cryo-CMOS", "cryogenic CMOS"]},
+]
+
+
+def _normalize(text):
+    return unicodedata.normalize("NFKC", str(text or ""))
+
+
+def _fold(token):
+    if token.isascii():
+        return token.lower()
+    return "".join(c for c in unicodedata.normalize("NFKD", token) if not unicodedata.combining(c)).casefold()
+
+
+def _tokenize(text):
+    result = []
+    for match in SEGMENT.finditer(_normalize(text)):
+        chunk = match.group(0)
+        if CJK_CHAR.match(chunk[0]):
+            result.extend(chunk)
+        else:
+            for part in re.findall(r"[A-Za-z0-9]+", chunk):
+                result.append(_fold(part))
+    return result
+
+
+def _compile_concepts():
+    table = {}
+    for concept in CONCEPTS:
+        variants = []
+        for form in concept["forms"]:
+            toks = tuple(_tokenize(form))
+            if toks and toks not in variants:
+                variants.append(toks)
+        compiled = {**concept, "variants": variants}
+        for variant in variants:
+            table.setdefault(variant, compiled)
+    return table
+
+
+VARIANTS = _compile_concepts()
+
+
+def _parse_query(query, terms="expand"):
+    if terms not in ("expand", "exact"):
+        raise ValueError("invalid_term_mode")
+    text = _normalize(query).strip()
+    if not text:
+        return []
+    groups = []
+    for match in QUOTED.finditer(text):
+        phrase = match.group(1) or match.group(2) or match.group(3) or ""
+        toks = _tokenize(phrase)
+        if toks:
+            groups.append({"kind": "phrase", "text": phrase.strip(), "alternatives": [tuple(toks)]})
+    remainder = QUOTED.sub(" ", text)
+    for clause in [part for part in re.split(r"[\s,，;；]+", remainder) if part]:
+        toks = _tokenize(clause)
+        if not toks:
+            continue
+        key = tuple(toks)
+        concept = VARIANTS.get(key)
+        if concept:
+            alternatives = list(concept["variants"]) if terms == "expand" else [key]
+            equivalents = [f for f in concept["forms"] if tuple(_tokenize(f)) != key] if terms == "expand" else []
+            groups.append({
+                "kind": "concept", "text": clause, "concept": concept["id"], "label": concept["label"],
+                "alternatives": alternatives, "equivalents": equivalents, "related": [],
+            })
+        else:
+            groups.append({"kind": "phrase" if len(toks) > 1 else "word", "text": clause, "alternatives": [key]})
+    if len(groups) >= 2:
+        merged = []
+        i = 0
+        while i < len(groups):
+            found = None
+            for span in (3, 2):
+                if i + span <= len(groups) and all(g["kind"] in ("word", "phrase") for g in groups[i:i + span]):
+                    combined = tuple(tok for g in groups[i:i + span] for tok in g["alternatives"][0])
+                    if combined in VARIANTS:
+                        found = (span, combined, VARIANTS[combined])
+                        break
+            if found:
+                span, key, concept = found
+                typed = " ".join(g["text"] for g in groups[i:i + span])
+                alternatives = list(concept["variants"]) if terms == "expand" else [key]
+                equivalents = [f for f in concept["forms"] if tuple(_tokenize(f)) != key] if terms == "expand" else []
+                merged.append({
+                    "kind": "concept", "text": typed, "concept": concept["id"], "label": concept["label"],
+                    "alternatives": alternatives, "equivalents": equivalents, "related": [],
+                })
+                i += span
+            else:
+                merged.append(groups[i])
+                i += 1
+        groups = merged
+    return groups[:30]
+
+
+def _fts_expression(groups, field=None):
+    parts = []
+    for group in groups:
+        options = ['"' + " ".join(alt).replace('"', '""') + '"' for alt in group["alternatives"] if alt]
+        if options:
+            parts.append(options[0] if len(options) == 1 else "(" + " OR ".join(options) + ")")
+    if not parts:
+        raise ValueError("invalid_query")
+    expr = " AND ".join(parts)
+    return field + ":(" + expr + ")" if field else expr
+
+
+def _describe(groups):
+    out = []
+    for group in groups:
+        if group["kind"] == "concept":
+            out.append({
+                "kind": "concept", "text": group["text"], "label": group["label"],
+                "alternatives": [" ".join(v) for v in group["alternatives"]],
+                "equivalents": group["equivalents"], "related": group.get("related", []),
+            })
+        else:
+            out.append({"kind": group["kind"], "text": group["text"]})
+    return out
+
+
+def resolve(value):
+    text = _normalize(value).strip()
+    if not text:
+        raise ValueError("invalid_identifier")
+    if "://" in text:
+        parsed = urlsplit(text)
+        if parsed.scheme not in ("http", "https") or (parsed.hostname or "").lower() not in CNKI_HOSTS:
+            raise ValueError("invalid_identifier")
+        qs = {k.lower(): v[0] for k, v in parse_qs(parsed.query).items() if v}
+        db_code = (qs.get("dbcode") or qs.get("dbname") or "").strip().upper()[:4]
+        filename = (qs.get("filename") or "").strip()
+        if not filename:
+            m = re.search(r"/(CDFD|CMFD)-([A-Za-z0-9._-]+?)\.htm", parsed.path, re.IGNORECASE)
+            if m:
+                db_code = db_code or m.group(1).upper()
+                filename = m.group(2)
+            else:
+                dm = re.search(r"/doi/10\.\d{4,9}/(d\.cnki\.[A-Za-z0-9._-]+)", parsed.path, re.IGNORECASE)
+                if dm:
+                    return None, dm.group(1).lower()
+        if not filename or not FILENAME_RE.fullmatch(filename):
+            raise ValueError("invalid_identifier")
+        prefix = db_code if db_code in ("CDFD", "CMFD", "CDMD") else "CDMD"
+        return f"{prefix}:{filename}", filename
+    doi_direct = re.fullmatch(r"(?:doi\s*[:：]?\s*)?10\.\d{4,9}/(d\.cnki\.[A-Za-z0-9._-]+)", text, re.IGNORECASE)
+    if doi_direct and FILENAME_RE.fullmatch(doi_direct.group(1)):
+        return None, doi_direct.group(1).lower()
+    if CNKI_ID_RE.fullmatch(text):
+        prefix, _, rest = text.partition(":")
+        return prefix.upper() + ":" + rest, rest if prefix.upper() != "CNKI" else None
+    if text.upper().startswith(("CDFD:", "CMFD:", "CDMD:", "CNKI:")):
+        prefix, _, rest = text.partition(":")
+        if not FILENAME_RE.fullmatch(rest):
+            raise ValueError("invalid_identifier")
+        return prefix.upper() + ":" + rest, rest if prefix.upper() != "CNKI" else None
+    if FILENAME_RE.fullmatch(text) and ("." in text or re.search(r"\d{6,}", text)):
+        return None, text
+    raise ValueError("invalid_identifier")
+
+
+def _split_list(value):
+    if not value:
+        return []
+    if isinstance(value, list):
+        return [str(v).strip() for v in value if str(v).strip()]
+    return [part.strip() for part in str(value).split(";") if part.strip()]
+
+def _data(value):
+    try:
+        result = json.loads(value)
+        if not isinstance(result, dict):
+            raise TypeError("invalid_cnki_record")
+        return result
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError("invalid_cnki_record") from exc
+
+
+class Catalog:
+    def __init__(self, profile, *, resources=None):
+        from .cnki_resources import LocalBundleProvider
+        self.config = json.loads(Path(profile).read_text(encoding="utf-8"))
+        self.local_preview = self.config.get("mode") == "local_preview" or not self.config.get("mysql")
+        if self.config.get("resource_backend", "local") not in {"local", "external"}:
+            raise ValueError("invalid_cnki_resource_backend")
+        self.resources = resources or LocalBundleProvider(self.config.get("raw_root"))
+        if not self.local_preview and self.config["mysql"].get("database") in ("cirdc", "cirdc_arxiv"):
+            raise ValueError("cnki_database_required")
+
+    @contextmanager
+    def connection(self):
+        allowed = ("host", "port", "user", "password", "unix_socket", "database")
+        with closing(pymysql.connect(
+            **{k: v for k, v in self.config["mysql"].items() if k in allowed},
+            charset="utf8mb4", cursorclass=pymysql.cursors.DictCursor,
+            connect_timeout=8, read_timeout=8, write_timeout=8,
+        )) as db, db.cursor() as cur:
+            cur.execute("SET SESSION MAX_EXECUTION_TIME=8000")
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute("SELECT application,instance_id,schema_version FROM cnki_identity WHERE singleton=1")
+            identity = cur.fetchone()
+            if (not identity or identity["application"] != "cirdc-cnki"
+                    or identity["instance_id"] != self.config["database_id"] or identity["schema_version"] != 1):
+                raise RuntimeError("cnki_identity_mismatch")
+            try:
+                yield cur
+            finally:
+                db.rollback()
+
+    def index_connection(self):
+        db = sqlite3.connect(Path(self.config["index_path"]).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            identity = db.execute("SELECT database_id,schema_version FROM identity").fetchall()
+            if [(r["database_id"], r["schema_version"]) for r in identity] != [(self.config["database_id"], 1)]:
+                raise RuntimeError("cnki_index_identity_mismatch")
+            deadline = time.monotonic() + 8
+            db.set_progress_handler(lambda: int(time.monotonic() > deadline), 20000)
+            return db
+        except BaseException:
+            db.close()
+            raise
+
+    @contextmanager
+    def reader(self):
+        if self.local_preview:
+            with closing(self.index_connection()) as db:
+                yield lambda sql, args=(): [dict(r) for r in db.execute(sql, args).fetchall()]
+        else:
+            with self.connection() as cur:
+                def query(sql, args=()):
+                    cur.execute(sql.replace("?", "%s"), tuple(args))
+                    return cur.fetchall()
+                yield query
+
+    @contextmanager
+    def index_reader(self):
+        with closing(self.index_connection()) as db:
+            yield lambda sql, args=(): [dict(r) for r in db.execute(sql, args).fetchall()]
+
+    @property
+    def table(self):
+        return "documents" if self.local_preview else "papers"
+
+    def _format_detail(self, row_id, doc):
+        item = {k: doc.get(k) for k in (
+            "cnki_id", "title_en", "degree_year", "abstract_en", "doi", "cnki_url", "fund", "pages",
+            "metadata_source", "unit_code", "issue_code", "kns_filename",
+        )}
+        item.update(paper_id=str(row_id), db_code=doc.get("db_code") or doc["cnki_id"].partition(":")[0],
+                    filename=doc.get("kns_filename") or doc.get("filename"), degree=doc.get("degree") or "unknown",
+                    language=doc.get("language") or "zh", source_database=doc.get("source_database") or "CNKI",
+                    source="cnki", metadata_coverage={"scope": "metadata"},
+                    abstract_state=doc.get("abstract_state") or "pending")
+        for key in ("title", "author", "institution", "major", "abstract"):
+            item[key] = doc.get(key) or ""
+        for key in ("advisors", "clc_codes", "keywords", "keywords_en", "enriched_sources"):
+            item[key] = doc.get(key) or []
+        resource = self.resources.summary(item)
+        item.update(has_document=resource["reading_ready"], has_fulltext=resource["state"] == "ready",
+                    resources=resource, pdf_stage=resource["resources"]["pdf"]["state"])
+        return item
+
+    def _lookup(self, query, *, paper_id=None, cnki_id=None, filename=None):
+        if paper_id is not None:
+            rows = query(f"SELECT id,document FROM {self.table} WHERE id=? AND deleted=0", (paper_id,))
+        else:
+            key = cnki_id or filename
+            if not key:
+                return None
+            rows = query(
+                f"SELECT DISTINCT p.id,p.document FROM {self.table} p LEFT JOIN paper_aliases a ON a.paper_id=p.id "
+                "WHERE p.deleted=0 AND (p.cnki_id=? OR lower(p.filename)=? OR lower(p.doi)=? "
+                "OR a.alias_value=? OR a.alias_value=?)", (key, key.lower(), key.lower(), key, key.lower()))
+        if len(rows) > 1:
+            raise ValueError("ambiguous_cnki_alias")
+        return rows[0] if rows else None
+
+    def paper(self, paper_id=None, cnki_id=None, filename=None):
+        with self.reader() as query:
+            row = self._lookup(query, paper_id=paper_id, cnki_id=cnki_id, filename=filename)
+        return self._format_detail(row["id"], _data(row["document"])) if row else None
+
+    def resource_paper(self, paper_id):
+        """Resolve identity without inspecting unrelated reading artifacts."""
+        with self.reader() as query:
+            row = self._lookup(query, paper_id=paper_id)
+        if not row:
+            return None
+        return {"paper_id": str(row["id"]), "cnki_id": _data(row["document"])["cnki_id"]}
+
+    def overview(self):
+        ready = self.resources.ready_ids()
+        with self.index_reader() as query:
+            counts = query("SELECT COUNT(*) AS total,SUM(CASE WHEN degree='doctoral' THEN 1 ELSE 0 END) AS doctoral,"
+                           "SUM(CASE WHEN degree='master' THEN 1 ELSE 0 END) AS master,"
+                           "MIN(degree_year) AS min_year,MAX(degree_year) AS max_year FROM documents WHERE deleted=0")[0]
+            institutions = query("SELECT institution AS name,unit_code,COUNT(*) AS count FROM documents "
+                                 "WHERE deleted=0 AND institution IS NOT NULL AND institution<>'' "
+                                 "GROUP BY institution,unit_code ORDER BY count DESC,institution,unit_code LIMIT 30")
+            majors = query("SELECT major AS name,COUNT(*) AS count FROM documents WHERE deleted=0 "
+                           "AND major IS NOT NULL AND major<>'' GROUP BY major ORDER BY count DESC,major LIMIT 30")
+            fulltext = query("SELECT COUNT(*) AS n FROM documents WHERE deleted=0 AND cnki_id IN (" +
+                             ",".join("?" for _ in ready) + ")", ready)[0]["n"] if ready else 0
+        return {"scope": "metadata", "indexed": counts["total"], "doctoral": int(counts["doctoral"] or 0),
+                "master": int(counts["master"] or 0), "fulltext_ready": fulltext,
+                "year_range": {"min": counts["min_year"] or 1999,
+                               "max": counts["max_year"] or datetime.now(timezone.utc).year},
+                "institutions": institutions, "majors": majors}
+
+    def advisors(self, *, institution="", q="", degree="", limit=30):
+        if len(institution) > 120 or len(q) > 120 or degree not in ("", "master", "doctoral") or not 1 <= limit <= 100:
+            raise ValueError("invalid_advisor_query")
+        where, values = ["p.deleted=0"], []
+        if institution:
+            where.append("a.institution=?")
+            values.append(institution)
+        if q:
+            where.append("instr(lower(a.advisor_name),lower(?))>0")
+            values.append(q)
+        if degree:
+            where.append("a.degree=?")
+            values.append(degree)
+        clause = " FROM paper_advisors a JOIN documents p ON p.id=a.paper_id WHERE " + " AND ".join(where)
+        with self.index_reader() as query:
+            groups = query("SELECT a.institution,a.advisor_name AS advisor,COUNT(DISTINCT a.paper_id) AS total,"
+                           "SUM(CASE WHEN a.degree='doctoral' THEN 1 ELSE 0 END) AS doctoral,"
+                           "SUM(CASE WHEN a.degree='master' THEN 1 ELSE 0 END) AS master,"
+                           "MIN(a.degree_year) AS year_from,MAX(a.degree_year) AS year_to" + clause +
+                           " GROUP BY a.institution,a.advisor_name ORDER BY total DESC,a.institution,a.advisor_name LIMIT ?",
+                           (*values, limit))
+            for group in groups:
+                rows = query("SELECT a.major,p.document" + clause + " AND a.institution=? AND a.advisor_name=?",
+                             (*values, group["institution"], group["advisor"]))
+                from collections import Counter
+                majors, keywords = Counter(), Counter()
+                for row in rows:
+                    if row["major"]:
+                        majors[row["major"]] += 1
+                    keywords.update(set(_data(row["document"]).get("keywords") or []))
+                group.update(top_majors=[{"name": name, "count": count} for name, count in sorted(majors.items(), key=lambda v: (-v[1], v[0]))[:5]],
+                             top_keywords=[{"name": name, "count": count} for name, count in sorted(keywords.items(), key=lambda v: (-v[1], v[0]))[:10]])
+                group["doctoral"], group["master"] = int(group["doctoral"] or 0), int(group["master"] or 0)
+        return {"items": groups}
+
+    def references(self, paper_id, *, offset=0, limit=50, version=None, order=None):
+        if (not 0 <= offset <= 10000000 or not 1 <= limit <= 100 or
+                order is not None and not 1 <= order <= 1000000 or
+                version is not None and not re.fullmatch(r"[a-f0-9]{32}", version)):
+            raise ValueError("invalid_reference_page")
+        with self.reader() as query:
+            if not self._lookup(query, paper_id=paper_id):
+                raise CatalogNotFound("not_found")
+            states = query("SELECT * FROM cnki_reference_state WHERE paper_id=?", (paper_id,))
+            current = states[0] if states else {"state": "missing", "version": None, "total": 0, "expected_total": None,
+                                               "source_presence": "unknown", "empty_reason": None, "checked_at": None, "error": None}
+            out = {"number": str(paper_id), **{k: current[k] for k in (
+                "state", "version", "total", "expected_total", "source_presence", "empty_reason", "checked_at", "error")},
+                "offset": offset, "limit": limit, "next_offset": None, "items": []}
+            if out["checked_at"] is not None:
+                out["checked_at"] = str(out["checked_at"])
+            selected = version or current["version"]
+            if not selected:
+                if order is not None:
+                    raise CatalogNotFound("reference_not_found")
+                return out
+            snapshots = query("SELECT * FROM cnki_reference_snapshots WHERE paper_id=? AND version=?", (paper_id, selected))
+            if not snapshots:
+                raise CatalogNotFound("reference_version_not_found")
+            snapshot = snapshots[0]
+            out.update(version=selected, total=snapshot["total"], expected_total=snapshot["expected_total"])
+            if version:
+                out.update(state=snapshot["state"], checked_at=snapshot["fetched_at"], error=None)
+            if order is not None:
+                rows = query("SELECT data FROM cnki_references WHERE paper_id=? AND version=? AND ordinal=?", (paper_id, selected, order))
+                if not rows:
+                    raise CatalogNotFound("reference_not_found")
+                return {"number": str(paper_id), "version": selected, "item": _reference_item(_data(rows[0]["data"]))}
+            rows = query("SELECT data FROM cnki_references WHERE paper_id=? AND version=? ORDER BY ordinal LIMIT ? OFFSET ?",
+                         (paper_id, selected, limit, offset))
+            out["items"] = [_reference_item(_data(row["data"])) for row in rows]
+            end = offset + len(rows)
+            out["next_offset"] = end if end < out["total"] else None
+            if out["checked_at"] is not None:
+                out["checked_at"] = str(out["checked_at"])
+            return out
+
+    def search(self, query, limit=20, cursor=None, *, field="all", sort="relevance", view="", k="20", terms="expand",
+               degree="", institution="", major="", clc="", year_from="", year_to="", totals="", advisor="", has_fulltext=""):
+        if (not 1 <= limit <= 100 or field not in SEARCH_FIELDS or sort not in ("relevance", "year") or
+                view not in ("", "top") or terms not in ("", "expand", "exact") or degree not in ("", "doctoral", "master") or
+                totals not in ("", "only", "defer") or has_fulltext not in ("", "0", "1")):
+            raise ValueError("invalid_search_options")
+        if (len(query) > 200 or max(len(institution), len(major), len(advisor)) > 120 or len(clc) > 32 or
+                clc and not re.fullmatch(r"[A-Za-z0-9.+/-]+", clc)):
+            raise ValueError("invalid_query")
+        low, high = int(year_from) if year_from else None, int(year_to) if year_to else None
+        if any(v is not None and not 1950 <= v <= 2200 for v in (low, high)) or low and high and low > high:
+            raise ValueError("invalid_year_range")
+        top = int(k or 20)
+        if top not in (10, 20, 50, 100):
+            raise ValueError("invalid_top_k")
+        if view == "top":
+            limit, sort = top, "relevance"
+        signature = hashlib.sha256(json.dumps([query, field, sort, view, top, terms, degree, institution, major, clc,
+                                               low, high, advisor, has_fulltext]).encode()).hexdigest()
+        offset = 0
+        if cursor:
+            try:
+                saved = json.loads(base64.urlsafe_b64decode(cursor))
+                if saved["q"] != signature or type(saved["offset"]) is not int or not 0 <= saved["offset"] <= 10000000:
+                    raise ValueError()
+                offset = saved["offset"]
+            except (ValueError, KeyError, TypeError):
+                raise ValueError("invalid_cursor") from None
+        exact_id = exact_filename = None
+        if field == "all" and query.strip():
+            try:
+                exact_id, exact_filename = resolve(query)
+            except ValueError:
+                pass
+        term_mode = "exact" if terms == "exact" else "expand"
+        groups = _parse_query(query, terms=term_mode) if query.strip() and not (exact_id or exact_filename) else []
+        if query.strip() and not (exact_id or exact_filename) and not groups:
+            raise ValueError("invalid_query")
+        where, values, from_sql = ["d.deleted=0"], [], "documents d"
+        match_expr = _fts_expression(groups, field=None if field == "all" else field) if groups else ""
+        if match_expr:
+            from_sql = "metadata_fts f JOIN documents d ON d.id=f.rowid"
+            where.append("metadata_fts MATCH ?")
+            values.append(match_expr)
+        if exact_id or exact_filename:
+            key = exact_id or exact_filename
+            where.append("(d.cnki_id=? OR lower(d.filename)=? OR d.id IN (SELECT paper_id FROM paper_aliases WHERE alias_value=? OR alias_value=?))")
+            values.extend((key, key.lower(), key, key.lower()))
+        for name, value in (("degree", degree),):
+            if value:
+                where.append(f"d.{name}=?")
+                values.append(value)
+        for name, value in (("institution", institution), ("major", major), ("clc_codes", clc)):
+            if value.strip():
+                where.append(f"instr(lower(COALESCE(d.{name},'')),lower(?))>0")
+                values.append(value.strip())
+        if advisor:
+            where.append("EXISTS (SELECT 1 FROM paper_advisors a WHERE a.paper_id=d.id AND a.advisor_name=?)")
+            values.append(advisor)
+        if low is not None:
+            where.append("d.degree_year>=?")
+            values.append(low)
+        if high is not None:
+            where.append("d.degree_year<=?")
+            values.append(high)
+        if has_fulltext:
+            ready = self.resources.ready_ids()
+            expr = "d.cnki_id IN (" + ",".join("?" for _ in ready) + ")" if ready else "1=0"
+            where.append("NOT (" + expr + ")" if has_fulltext == "0" else expr)
+            values.extend(ready)
+        clause = " WHERE " + " AND ".join(where)
+        explanation = {"terms": term_mode, "groups": _describe(groups)}
+        if exact_id or exact_filename:
+            explanation["number"] = exact_id or exact_filename
+        with self.index_reader() as read:
+            total = read("SELECT COUNT(*) AS n FROM " + from_sql + clause, values)[0]["n"] if totals != "defer" else None
+            rows = []
+            if totals != "only":
+                ordering = "COALESCE(d.degree_year,0) DESC,d.id DESC"
+                if match_expr and sort == "relevance":
+                    ordering = "bm25(metadata_fts) ASC," + ordering
+                rows = read("SELECT d.id,d.document FROM " + from_sql + clause + " ORDER BY " + ordering + " LIMIT ? OFFSET ?",
+                            (*values, limit + 1, offset))
+        items = []
+        for position, row in enumerate(rows[:limit], offset + 1):
+            item = self._format_detail(row["id"], _data(row["document"]))
+            item["year"] = item["degree_year"]
+            if view == "top":
+                item["position"] = position
+            items.append(item)
+        return {"scope": "metadata", "items": items, "query": explanation, "total": total, "total_exact": True,
+                "partial": False, "next_cursor": base64.urlsafe_b64encode(json.dumps({"q": signature, "offset": offset + limit}).encode()).decode()
+                if len(rows) > limit and view != "top" else None}
+
+
+class CatalogNotFound(LookupError):
+    pass
+
+
+def _reference_item(item):
+    item = {k: v for k, v in item.items() if k in {"order", "label", "text", "title", "authors", "year", "doi",
+            "arxiv_id", "cnki_key", "target_kind", "target_id", "target_number", "target_url"}}
+    kind, target = item.get("target_kind"), str(item.get("target_number") or item.get("target_id") or "")
+    expected = {"ieee_paper": "/papers/", "arxiv_paper": "/arxiv/papers/", "cnki_paper": "/cnki/papers/"}
+    if kind in expected and re.fullmatch(r"[0-9]{1,64}", target):
+        return dict(item, target_number=target, target_url=expected[kind] + target)
+    if kind == "scholar":
+        from urllib.parse import urlencode
+        return dict(item, target_url="https://scholar.google.com/scholar?" + urlencode({"q": item.get("title") or item.get("text") or ""}))
+    raise RuntimeError("invalid_cnki_reference_target")
+
+
+def routes(catalog=None, *, resource_provider=None):
+    from .cnki_resources import ResourceError, resource_routes
+    profile = os.environ.get("CIRDC_CNKI_READER_CONFIG")
+    if catalog is None and not profile:
+        return []
+    catalog = catalog or Catalog(profile, resources=resource_provider)
+    if resource_provider is not None:
+        catalog.resources = resource_provider
+
+    async def endpoint(request):
+        try:
+            params, path = request.query_params, request.url.path
+            paper_id = request.path_params.get("paper_id")
+            if path.endswith("/overview"):
+                value = await run_in_threadpool(catalog.overview)
+            elif path.endswith("/advisors"):
+                value = await run_in_threadpool(catalog.advisors, institution=params.get("institution", ""), q=params.get("q", ""),
+                                                degree=params.get("degree", ""), limit=int(params.get("limit", 30)))
+            elif path.endswith("/resolve"):
+                cnki_id, filename = resolve(params.get("id", ""))
+                paper = await run_in_threadpool(catalog.paper, cnki_id=cnki_id, filename=filename)
+                if not paper:
+                    raise CatalogNotFound("not_found")
+                value = {"paper": paper}
+            elif "/references" in path:
+                value = await run_in_threadpool(catalog.references, paper_id, offset=int(params.get("offset", 0)),
+                                                limit=int(params.get("limit", 50)), version=params.get("version"),
+                                                order=request.path_params.get("order"))
+            elif paper_id is not None:
+                paper = await run_in_threadpool(catalog.paper, paper_id=paper_id)
+                if not paper:
+                    raise CatalogNotFound("not_found")
+                value = {"paper": paper}
+            else:
+                options = {key: params[key] for key in ("field", "sort", "view", "k", "terms", "degree", "institution", "major",
+                                                        "clc", "year_from", "year_to", "totals", "advisor", "has_fulltext") if key in params}
+                value = await run_in_threadpool(catalog.search, params.get("q", ""), int(params.get("limit", 20)), params.get("cursor"), **options)
+            return JSONResponse(value, headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
+        except CatalogNotFound as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except ResourceError as exc:
+            return JSONResponse({"error": exc.code}, status_code=exc.status)
+        except ValueError:
+            return JSONResponse({"error": "invalid_cnki_query"}, status_code=422)
+        except (OSError, RuntimeError, sqlite3.Error, pymysql.MySQLError):
+            return JSONResponse({"error": "cnki_catalog_unavailable"}, status_code=503)
+
+    return [Route(path, endpoint) for path in ("/api/cnki/papers", "/api/cnki/overview", "/api/cnki/advisors", "/api/cnki/resolve",
+            "/api/cnki/papers/{paper_id:int}", "/api/cnki/papers/{paper_id:int}/references", "/api/cnki/papers/{paper_id:int}/references/{order:int}")
+            ] + ([] if catalog.config.get("resource_backend", "local") == "external" else resource_routes(catalog, catalog.resources))

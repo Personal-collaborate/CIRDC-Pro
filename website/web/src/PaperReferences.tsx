@@ -6,12 +6,12 @@ type Fetcher=(path:string,method?:string,data?:unknown)=>Promise<any>;
 const states:Record<string,string>={missing:'参考文献尚未获取',queued:'参考文献等待获取',fetching:'正在获取参考文献',complete:'参考文献已收录',no_data:'已确认没有参考文献',unavailable:'来源未提供参考文献',partial:'参考文献尚未完整',blocked:'参考文献访问受限',failed:'参考文献获取未完成',disabled:'参考文献功能尚未启用'};
 const fmt=(value:number)=>value.toLocaleString(locale());
 
-export default function PaperReferences({number,fetcher,jump}:{number:string;fetcher:Fetcher;jump?:ReferenceJump|null}){
+export default function PaperReferences({number,fetcher,jump,basePath}:{number:string;fetcher:Fetcher;jump?:ReferenceJump|null;basePath?:string}){
  useLanguage();
  const [expanded,setExpanded]=useState(false),expandedJump=useRef<number|null>(null);
  const [view,setView]=useState<ReferencesPage|null>(null),[loading,setLoading]=useState(true),[more,setMore]=useState(false),[locating,setLocating]=useState(false),[error,setError]=useState(''),[selected,setSelected]=useState<number|null>(null),[notice,setNotice]=useState('');
  const panel=useRef<HTMLElement>(null),current=useRef<ReferencesPage|null>(null),generation=useRef(0),mounted=useRef(false),ensured=useRef(false),timer=useRef<ReturnType<typeof setTimeout>|undefined>(undefined),navigation=useRef(0);
- const base='/api/papers/'+encodeURIComponent(number)+'/references',panelId='paper-references-'+number,contentId=panelId+'-content';
+ const base=basePath??('/api/papers/'+encodeURIComponent(number)+'/references'),panelId='paper-references-'+number,contentId=panelId+'-content';
  function valid(page:ReferencesPage){if(page.number!==number||!Array.isArray(page.items)||!Number.isSafeInteger(page.total)||page.total<0||(!page.version&&page.items.length))throw Error('reference_snapshot_mismatch');}
  function apply(page:ReferencesPage,append=false){
   valid(page);const previous=current.current,next=mergeReferencePage(previous,page,append);
@@ -25,7 +25,7 @@ export default function PaperReferences({number,fetcher,jump}:{number:string;fet
    let page:ReferencesPage=await fetcher(base+'?offset=0&limit='+REFERENCE_PAGE_SIZE);
    if(!mounted.current||request!==generation.current)return;
    apply(page);
-   if(allowEnsure&&shouldEnsureReferences(page)&&!ensured.current){
+   if(allowEnsure&&!basePath&&shouldEnsureReferences(page)&&!ensured.current){
     ensured.current=true;page=await fetcher(base+'/ensure','POST',{});
     if(!mounted.current||request!==generation.current)return;apply(page);
    }
@@ -37,7 +37,7 @@ export default function PaperReferences({number,fetcher,jump}:{number:string;fet
   mounted.current=true;ensured.current=false;current.current=null;expandedJump.current=null;setExpanded(false);setView(null);setError('');setLoading(true);setMore(false);setSelected(null);setNotice('');
   const request=++generation.current;void readStatus(request,true);
   return()=>{mounted.current=false;generation.current++;navigation.current++;clearTimer();};
- },[number,fetcher]);
+ },[number,fetcher,base]);
  function refresh(){clearTimer();navigation.current++;setMore(false);setLocating(false);setError('');setLoading(true);void readStatus(++generation.current,false);}
  async function loadMore(){
   const snapshot=current.current;if(!snapshot?.version||snapshot.next_offset===null||more)return;
@@ -54,7 +54,7 @@ export default function PaperReferences({number,fetcher,jump}:{number:string;fet
   const snapshot=current.current,origin=jump.source;
   origin.classList.add('document-citation-origin');setNotice('');setError('');
   if(!snapshot?.version){
-   setNotice(!snapshot||referencesPending(snapshot.state)||snapshot.state==='missing'?t('参考文献仍在获取，完成后将定位该条目。'):t('当前没有可定位的参考文献。'));panel.current?.scrollIntoView({block:'start'});
+   setNotice(!snapshot||referencesPending(snapshot.state)||(!basePath&&snapshot.state==='missing')?t('参考文献仍在获取，完成后将定位该条目。'):t('当前没有可定位的参考文献。'));panel.current?.scrollIntoView({block:'start'});
    return()=>origin.classList.remove('document-citation-origin');
   }
   if(referencesPending(snapshot.state)&&jump.order>snapshot.total){setNotice(t('参考文献仍在获取，完成后将定位该条目。'));return()=>origin.classList.remove('document-citation-origin');}
@@ -89,7 +89,7 @@ export default function PaperReferences({number,fetcher,jump}:{number:string;fet
   {jump?.source.isConnected&&<button type="button" className="reference-return" onClick={returnToCitation}>{t('返回引用位置')}</button>}
   {!!view?.items.length&&<ol className="paper-reference-list">{view.items.map(item=>{
    const link=referenceLink(item),content=<ScientificTitle value={item.text||item.title} fallback={t('未提供参考文献文本')}/>;
-   return <li key={view.version+':'+item.order} data-reference-order={item.order} className={selected===item.order?'is-highlighted':undefined} tabIndex={-1} aria-current={selected===item.order?'true':undefined}><span className="reference-number">{referenceLabel(item)}</span><div className="reference-text">{link?<a href={link.href} target="_blank" rel="noopener noreferrer" className="paper-reference-link">{content}</a>:content}{link&&<small>{link.kind==='paper'?t('站内论文'):t('Google Scholar 搜索')} ↗</small>}</div></li>;
+   return <li key={view.version+':'+item.order} data-reference-order={item.order} className={selected===item.order?'is-highlighted':undefined} tabIndex={-1} aria-current={selected===item.order?'true':undefined}><span className="reference-number">{referenceLabel(item)}</span><div className="reference-text">{link?<a href={link.href} target="_blank" rel="noopener noreferrer" className="paper-reference-link">{content}</a>:content}{link&&<small>{t(({paper:'IEEE 论文',arxiv:'arXiv 论文',cnki:'知网硕博',scholar:'Google Scholar 搜索'} as const)[link.kind])} ↗</small>}</div></li>;
   })}</ol>}
   {empty&&!error&&<p className="muted references-empty">{view.source_presence==='absent'||view.empty_reason==='section_absent'?t('官网未提供参考文献。'):view.empty_reason==='zero_count'||view.state==='no_data'||(view.state==='complete'&&view.total===0)?t('无参考文献。'):view.state==='unavailable'?t('参考文献待确认。'):t('暂无参考文献。')}</p>}
   {view?.version&&view.next_offset!==null&&<button type="button" className="load-more reference-load-more" disabled={more||loading} onClick={()=>void loadMore()}>{more?t('正在载入参考文献…'):t('加载更多参考文献')}</button>}

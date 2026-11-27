@@ -3,6 +3,9 @@ import {useFavoriteStates,type FavoriteTarget} from './favorites';
 import {useAccount} from './account';
 import React,{useCallback,useEffect,useId,useMemo,useRef,useState} from 'react';
 import ArxivPage from './ArxivPage';
+import CnkiPage from './CnkiPage';
+import CnkiFilters from './CnkiFilters';
+import {cnkiCitationRecord,cnkiAdvisorHref,type CnkiThesis} from './cnkiCitations';
 import {t,useLanguage,localizedText,contentTypeLabel} from './i18n';
 import {api} from './api';
 import {fmt,contentStateNames} from './format';
@@ -26,29 +29,30 @@ import {arxivCitationRecord} from './arxivCitations';
 import {decodeTexAccents} from './texAccents';
 import {arxivDate} from './arxivDate';
 import {resultSelection} from './resultSelection';
-import {activeEntries,allSources,effectiveSort,fieldOnlySource,fieldsFor,filtersFromSearch,blankFilters,paperKey,parsePaperKey,requestParams,searchHref,selectedSources,toggleSource,unavailableSources,type Source,type SourceNote,type SourceStatus,type UnifiedFilters} from './unifiedSearch';
+import {activeEntries,configuredSources,cnkiKeys,effectiveSort,fieldOnlySource,fieldsFor,filtersFromSearch,blankFilters,paperKey,parsePaperKey,requestParams,searchHref,selectedSources,toggleSource,unavailableSources,type Source,type SourceNote,type SourceStatus,type UnifiedFilters} from './unifiedSearch';
 import type {FulltextStatus,Index,Paper,QueryInfo,Venue} from './types';
 import './arxiv.css';
 const BatchDownloadDialog=React.lazy(()=>import('./BatchDownloadDialog'));
 const CitationDialog=React.lazy(()=>import('./CitationDialog'));
 const sidebarQuery='(min-width:1024px)',restoreKey='cirdc.search.restore.v1';
 type ArxivRow={paper_id:string;arxiv_id:string;title:string;authors_raw:string;abstract:string;categories:string[];year:number;submitted_at?:string|null;position?:number;requested_version?:number};
-type Row={number:string;source:'ieee';paper:Paper}|{number:string;source:'arxiv';paper:ArxivRow};
+type CnkiRow=CnkiThesis&{title_en?:string;abstract?:string;clc_codes?:string[]};
+type Row={number:string;source:'ieee';paper:Paper}|{number:string;source:'arxiv';paper:ArxivRow}|{number:string;source:'cnki';paper:CnkiRow};
 type SourceInfo=Partial<Record<Source,SourceStatus>>;
-const draftKeys=['kind','year_from','year_to','abstract_state','keywords_state','category'] as const;
-const sourceLabel:Record<Source,string>={ieee:'IEEE',arxiv:'arXiv'};
+const draftKeys=['kind','year_from','year_to','abstract_state','keywords_state','category',...cnkiKeys] as const;
+const sourceLabel:Record<Source,string>={ieee:'IEEE',arxiv:'arXiv',cnki:'知网硕博'};
 function invalidYearRange(f:Pick<UnifiedFilters,'year_from'|'year_to'>){return !!f.year_from&&!!f.year_to&&Number(f.year_from)>Number(f.year_to);}
-function toRow(item:any):Row{return item.source==='arxiv'?{number:paperKey('arxiv',item.paper_id),source:'arxiv',paper:{...item,paper_id:String(item.paper_id)}}:{number:paperKey('ieee',item.number),source:'ieee',paper:item};}
-function favoriteTarget(row:Row):FavoriteTarget{return row.source==='ieee'?{source:'ieee',paperId:String(row.paper.number)}:{source:'arxiv',paperId:row.paper.paper_id,version:row.paper.requested_version||'latest'};}
+function toRow(item:any):Row{return item.source==='cnki'?{number:paperKey('cnki',item.paper_id),source:'cnki',paper:{...item,paper_id:String(item.paper_id)}}:item.source==='arxiv'?{number:paperKey('arxiv',item.paper_id),source:'arxiv',paper:{...item,paper_id:String(item.paper_id)}}:{number:paperKey('ieee',item.number),source:'ieee',paper:item};}
+function favoriteTarget(row:Row):FavoriteTarget{return row.source==='cnki'?{source:'cnki',paperId:row.paper.paper_id}:row.source==='ieee'?{source:'ieee',paperId:String(row.paper.number)}:{source:'arxiv',paperId:row.paper.paper_id,version:row.paper.requested_version||'latest'};}
 
 export default function ReaderPage(){
- return /^\/arxiv\/papers\/\d+$/.test(location.pathname)?<ArxivPage/>:<UnifiedSearchPage/>;
+ return /^\/cnki\/papers\/\d+$/.test(location.pathname)?<CnkiPage/>:/^\/arxiv\/papers\/\d+$/.test(location.pathname)?<ArxivPage/>:<UnifiedSearchPage/>;
 }
 function SourcePicker({value,disabled,onChange}:{value:string;disabled:boolean;onChange:(value:string)=>void}){
  const chosen=selectedSources(value);
- return <fieldset className="search-sources" disabled={disabled}><legend className="sr-only">{t('检索来源')}</legend>{allSources.map(source=>{const only=chosen.length===1&&chosen[0]===source;return <label key={source} className="search-source" title={only?t('至少保留一个来源'):undefined}><input type="checkbox" checked={chosen.includes(source)} aria-disabled={only||undefined} onChange={e=>{if(!only)onChange(toggleSource(value,source,e.target.checked));}}/><span>{sourceLabel[source]}</span></label>;})}</fieldset>;
+ return <fieldset className="search-sources" disabled={disabled}><legend className="sr-only">{t('检索来源')}</legend>{configuredSources().map(source=>{const only=chosen.length===1&&chosen[0]===source;return <label key={source} className="search-source" title={only?t('至少保留一个来源'):undefined}><input type="checkbox" checked={chosen.includes(source)} aria-disabled={only||undefined} onChange={e=>{if(!only)onChange(toggleSource(value,source,e.target.checked));}}/><span>{t(sourceLabel[source])}</span></label>;})}</fieldset>;
 }
-function SourceBadge({source}:{source:Source}){return <span className="source-badge" data-source={source}>{sourceLabel[source]}</span>;}
+function SourceBadge({source}:{source:Source}){return <span className="source-badge" data-source={source}>{t(sourceLabel[source])}</span>;}
 
 function UnifiedSearchPage(){
  useLanguage();
@@ -69,7 +73,8 @@ function UnifiedSearchPage(){
  const [filters,setFilters]=useState<UnifiedFilters>(initial),[applied,setApplied]=useState<UnifiedFilters>(initial),[venueText,setVenueText]=useState(initial.venue),[venues,setVenues]=useState<Venue[]>([]),[index,setIndex]=useState<Index>(),[arxivIndexed,setArxivIndexed]=useState<number>();
  const [cursor,setCursor]=useState<string|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState(''),[total,setTotal]=useState<number|null>(null),[rowInfo,setRowInfo]=useState<SourceInfo>(),[countInfo,setCountInfo]=useState<SourceInfo>(),[notes,setNotes]=useState<SourceNote[]>([]);
  const [detail,setDetail]=useState<string|null>(window.location.pathname.match(/^\/papers\/(\d+)/)?.[1]||null);
- const sources=selectedSources(applied.sources),draftSources=selectedSources(filters.sources),ieee=draftSources.includes('ieee'),arxiv=draftSources.includes('arxiv'),both=ieee&&arxiv;
+ const sources=selectedSources(applied.sources),draftSources=selectedSources(filters.sources),ieee=draftSources.includes('ieee'),arxiv=draftSources.includes('arxiv'),cnki=draftSources.includes('cnki'),both=draftSources.length>1;
+ useEffect(()=>{if(draftSources.length===1&&cnki)setFiltersOpen(true);},[filters.sources]);
  useEffect(()=>{try{localStorage.setItem(pageSizePreference,applied.limit);}catch{/* The URL still preserves this setting. */}},[applied.limit]);
  function cancelCount(){countAbort.current?.abort();countFrames.current.forEach(cancelAnimationFrame);countFrames.current=[];}
  useEffect(()=>()=>cancelCount(),[]);
@@ -170,6 +175,7 @@ function UnifiedSearchPage(){
   const match=/^\/api\/papers\/([^/]+)$/.exec(path);
   if(!match)return api(path,method,data);
   const {source,id}=parsePaperKey(decodeURIComponent(match[1]));
+  if(source==='cnki'){const {paper:p}=await api('/api/cnki/papers/'+id);return {paper:{number:id,record:cnkiCitationRecord(p),resources:resources&&p.resources?.resources?.pdf?.state==='ready'?[{id:'cnki:'+id,kind:'pdf',media_type:'application/pdf',href:'/api/cnki/papers/'+id+'/files/pdf',reader_href:'/api/cnki/papers/'+id+'/pdf/reader'}]:[]}};}
   if(source!=='arxiv')return api('/api/papers/'+encodeURIComponent(id));
   const value=await api('/api/arxiv/papers/'+id),p=value.paper,v=versions.get(id)||Math.max(...p.versions.map((x:any)=>x.version));
   const paper:any={number:id,record:arxivCitationRecord(p,v),resources:[]};
@@ -181,12 +187,13 @@ function UnifiedSearchPage(){
  if(detail)return <><PaperDetail number={detail} back={back} initialQuery={applied.q} onSearch={searchFromPaper}/><SelectionCopy/></>;
 
  const choices=venues.filter(v=>(!filters.kind||v.kind===filters.kind)&&(!venueText||(v.number+' '+v.title).toLowerCase().includes(venueText.toLowerCase()))).slice(0,80);
- const firstYear=ieee?1800:1991,latestYear=Math.min(2200,Math.max(new Date().getFullYear(),index?.year_range?.max||0,Number(filters.year_from)||0,Number(filters.year_to)||0));
+ const firstYear=ieee?1800:cnki?1950:1991,latestYear=Math.min(2200,Math.max(new Date().getFullYear(),index?.year_range?.max||0,Number(filters.year_from)||0,Number(filters.year_to)||0));
  const years=Array.from({length:latestYear-firstYear+1},(_,i)=>latestYear-i);
  const pending=draftKeys.some(key=>filters[key]!==applied[key])||(ieee&&venueText.split(' · ')[0].trim()!==applied.venue);
- const appliedIeee=sources.includes('ieee'),appliedArxiv=sources.includes('arxiv'),appliedBoth=appliedIeee&&appliedArxiv;
+ const appliedIeee=sources.includes('ieee'),appliedArxiv=sources.includes('arxiv'),appliedBoth=sources.length>1;
  const families=appliedIeee?orderVenueFamilies(selectedVenueFamilies(applied.venue_tags)):[];
  const kindLabel=(kind:string)=>kind==='Journals'?t('期刊'):kind==='Conferences'?t('会议'):kind;
+ const cnkiLabels:Record<string,string>={degree:t('学位级别'),institution:t('学位授予单位'),advisor:t('导师'),major:t('学科专业'),clc:t('中图分类号'),has_fulltext:t('全文可用')};
  const chips:{key:string;label:string;source?:Source;remove:Partial<UnifiedFilters>}[]=[
   ...(applied.year_from||applied.year_to?[{key:'years',label:applied.year_from&&applied.year_to?applied.year_from+'–'+applied.year_to:applied.year_from?t('{year} 年起',{year:applied.year_from}):t('至 {year} 年',{year:applied.year_to}),remove:{year_from:'',year_to:''}}]:[]),
   ...(appliedIeee?[
@@ -196,20 +203,20 @@ function UnifiedSearchPage(){
    ...(applied.keywords_state?[{key:'keywords',label:t('关键词：')+t(contentStateNames[applied.keywords_state]||applied.keywords_state),source:'ieee' as const,remove:{keywords_state:''}}]:[]),
    ...families.map(f=>({key:'family-'+f.key,label:f.label,source:'ieee' as const,remove:{venue_tags:venueFamilies.filter(x=>x.key!==f.key&&families.some(s=>s.key===x.key)).map(x=>x.key).join(',')}})),
   ]:[]),
+  ...(sources.includes('cnki')?cnkiKeys.filter(key=>applied[key]).map(key=>({key:'cnki:'+key,label:cnkiLabels[key]+(key==='has_fulltext'?'':'：'+(key==='degree'?t(applied[key]==='doctoral'?'博士':'硕士'):applied[key])),source:'cnki' as const,remove:{[key]:''}})):[]),
   ...(appliedArxiv?selectedArxivCategories(applied.category).map(code=>({key:'category:'+code,label:arxivCategoryLabel(code),source:'arxiv' as const,remove:{category:toggleArxivCategory(applied.category,code)}})):[]),
  ];
  const activeCount=chips.length,topView=applied.view==='top';
- const fieldLabels:Record<string,string>={all:t('全部'),title:t('标题'),authors:t('作者'),keywords:t('关键词'),abstract:t('摘要'),body:t('正文'),categories:t('学科分类')};
+ const fieldLabels:Record<string,string>={all:t('全部'),title:t('标题'),authors:t('作者'),keywords:t('关键词'),abstract:t('摘要'),body:t('正文'),categories:t('学科分类'),advisor:t('导师'),institution:t('高校'),major:t('专业'),clc:t('分类号')};
  const fields=fieldsFor(draftSources).map(field=>[field,fieldLabels[field]] as [string,string]);
  const chronological=both?t('时间从新到旧'):arxiv?t('最新投稿'):t('年份从新到旧');
- const placeholder=filters.field==='authors'?(arxiv&&!ieee?t('输入作者姓名'):t('输入作者姓名或 IEEE 作者 ID')):filters.field==='body'?t('输入正文中的词、短语或一句原文'):both?t('搜索标题、作者、摘要，或输入编号 / DOI / arXiv 编号'):arxiv?t('搜索标题、作者、摘要，或输入 arXiv 编号'):t('搜索论文、作者、关键词，或输入编号 / DOI');
- const title=t('IEEE 与 arXiv 论文检索');
+ const placeholder=filters.field==='authors'?(!ieee?t('输入作者姓名'):t('输入作者姓名或 IEEE 作者 ID')):filters.field==='body'?t('输入正文中的词、短语或一句原文'):cnki&&!both?t('搜索标题、作者、导师、高校、关键词或知网编号'):both?t('搜索标题、作者、摘要，或输入编号 / DOI / arXiv 编号'):arxiv?t('搜索标题、作者、摘要，或输入 arXiv 编号'):t('搜索论文、作者、关键词，或输入编号 / DOI');
+ const title=t(configuredSources().includes('cnki')?'IEEE、arXiv 与知网硕博论文检索':'IEEE 与 arXiv 论文检索');
  const unavailable=unavailableSources(rowInfo),partial=unavailable.length>0;
- const fieldNote=notes.find(note=>note.code==='field_not_supported');
- const onlySource=fieldNote?allSources.find(source=>source!==fieldNote.source&&sources.includes(source)):fieldOnlySource(applied.field,sources);
+ const onlySource=fieldOnlySource(applied.field,sources);
  const unconfigured=notes.some(note=>note.code==='source_unconfigured'&&note.source==='arxiv');
  const counted=sources.filter(source=>countInfo?.[source]?.status==='ok'&&typeof countInfo[source]?.total==='number');
- const breakdown=sources.length>1&&(counted.length>1||partial)?counted.map(source=>sourceLabel[source]+' '+fmt(countInfo![source]!.total!)):[];
+ const breakdown=sources.length>1&&(counted.length>1||partial)?counted.map(source=>t(sourceLabel[source])+' '+fmt(countInfo![source]!.total!)):[];
  const totalText=countFailed?t('总数暂不可用'):partial?(counted.length?'':total===null&&!countInfo?t('正在统计总数…'):''):total===null?t('正在统计总数…'):topView?t('前 {k} 篇 · 共 {n} 篇匹配',{k:fmt(rows.length),n:fmt(total)}):insight.exact?t('共 {n} 条',{n:fmt(total)}):t('至少 {n} 条',{n:fmt(total)});
  const known=new Set(arxivCategories.map(category=>category.code)),categoryChoices=[...arxivCategories.map(category=>({code:category.code,name:category.name})),...[...new Set(rows.flatMap(row=>row.source==='arxiv'?row.paper.categories||[]:[]))].filter(code=>!known.has(code)).sort().map(code=>({code,name:''}))];
  const selectedRows=rows.filter(row=>selectedKeys.has(row.number));
@@ -237,6 +244,7 @@ function UnifiedSearchPage(){
        {!both&&<h2 className="filter-heading">{t('更多条件')}</h2>}
        <label>{t('分类代码')}<input form={formId} list="arxiv-categories" value={filters.category} onChange={e=>update('category',e.target.value.trim())} placeholder={t('如 eess.SP,cs.AR（逗号分隔）')}/><datalist id="arxiv-categories">{categoryChoices.map(category=><option key={category.code} value={category.code} label={category.name||undefined}/>)}</datalist></label>
       </section>}
+      {cnki&&<CnkiFilters filters={filters} applied={applied} formId={formId} onChange={update} onAdvisor={(institution,advisor)=>applySearch({...filters,sources:'cnki',q:'',field:'all',institution,advisor})}/>}
       <form id={formId} className="filter-form" aria-labelledby={both?'filter-form-title':undefined} aria-label={both?undefined:t('更多条件')} onSubmit={e=>{e.preventDefault();applySearch(filters);}}>
        {both&&<h2 id="filter-form-title" className="filter-source-heading">{t('年份')}</h2>}
        <div className="year-range"><label>{t('起始年份')}<select aria-label={t('起始年份')} value={filters.year_from} onChange={e=>update('year_from',e.target.value)}><option value="">{t('不限')}</option>{years.map(year=><option key={year} value={year} disabled={!!filters.year_to&&year>Number(filters.year_to)}>{year}</option>)}</select></label><label>{t('结束年份')}<select aria-label={t('结束年份')} value={filters.year_to} onChange={e=>update('year_to',e.target.value)}><option value="">{t('不限')}</option>{years.map(year=><option key={year} value={year} disabled={!!filters.year_from&&year<Number(filters.year_from)}>{year}</option>)}</select></label></div>
@@ -252,13 +260,13 @@ function UnifiedSearchPage(){
     {activeCount>0&&<div className="active-filters" role="group" aria-label={t('当前条件')}><span className="active-filters-label">{t('当前条件')}</span>{chips.map(chip=><button type="button" key={chip.key} className="filter-chip" aria-label={t('移除条件：{name}',{name:(appliedBoth&&chip.source?sourceLabel[chip.source]+' ':'')+chip.label})} onClick={()=>removeFilter(chip.remove)}>{appliedBoth&&chip.source&&<SourceBadge source={chip.source}/>}<span>{chip.label}</span><Icon name="close"/></button>)}<button type="button" className="text-button" onClick={clearAll}>{t('清除全部条件')}</button></div>}
     {applied.q.trim()&&<SearchInsights query={insight.query} fulltext={insight.fulltext} field={applied.field} onTerm={term=>applySearch({...filters,q:term})}/>}
     <div className="result-toolbar"><h2 id="results-title" ref={resultsTitle} tabIndex={-1}>{topView?t('最相关论文'):applied.q?t('检索结果'):t('浏览论文')}</h2><span className="result-count" role="status">{totalText&&<span className="result-total">{totalText}{countFailed&&rowInfo&&<button type="button" className="text-button" onClick={()=>void readCount(applied,latestRequest.current)}>{t('重试统计')}</button>}</span>}{breakdown.length>0&&<span className="result-sources">{breakdown.join(' · ')}</span>}<span className="result-loaded">{t('已载入 {n} 条',{n:fmt(rows.length)})}</span></span>{!topView&&<PageSizeControl value={applied.limit} onChange={limit=>applySearch({...applied,limit},applied.venue)}/>}</div>
-    {partial&&<div className="source-alert" role="alert"><Icon name="info"/><span>{t('{source} 暂时无法检索，当前结果不含该来源。',{source:unavailable.map(source=>sourceLabel[source]).join(' / ')})}</span><button type="button" className="text-button" disabled={busy} onClick={()=>void load(applied)}>{t('重试')}</button></div>}
+    {partial&&<div className="source-alert" role="alert"><Icon name="info"/><span>{t('{source} 暂时无法检索，当前结果不含该来源。',{source:unavailable.map(source=>t(sourceLabel[source])).join(' / ')})}</span><button type="button" className="text-button" disabled={busy} onClick={()=>void load(applied)}>{t('重试')}</button></div>}
     {onlySource&&!partial&&<p className="source-note" role="status">{t('当前字段仅匹配 {source} 论文',{source:sourceLabel[onlySource]})}</p>}
     {unconfigured&&<p className="source-note" role="status">{t('arXiv 检索暂未启用')}</p>}
     <PaperSelectionToolbar total={rows.length} count={selectedRows.length} disabled={busy} onAll={checked=>dispatchResults({type:'all',checked})} onCite={()=>setCitationKeys(selectedRows.map(row=>row.number))} onDownload={()=>setDownloadKeys(selectedRows.map(row=>row.number))}/>
     {error&&<div className="error-box" role="alert"><span>{t(error)}</span>{!busy&&<button type="button" className="text-button" onClick={()=>void load(applied)}>{t('重试')}</button>}</div>}
     {busy&&!rows.length?<div className="paper-list is-loading" role="status"><span className="sr-only">{t('正在检索…')}</span>{[0,1,2].map(i=><div className="paper-skeleton" key={i} aria-hidden="true"><i/><i/><i/></div>)}</div>
-    :!rows.length?(!error&&<div className="empty"><Icon name="search"/><h3>{applied.field==='body'&&!applied.q.trim()?t('输入要在正文中查找的词句'):t('当前范围未找到记录')}</h3>{!(applied.field==='body'&&!applied.q.trim())&&<p>{applied.field==='body'?t('仅检索已索引正文，可尝试其他词句或切换元数据检索。'):appliedBoth?t('试试其他搜索词，或放宽筛选条件。'):appliedArxiv?t('试试其他搜索词，或放宽分类和年份条件。'):t('试试其他搜索词，或放宽刊会和年份条件。')}</p>}{activeCount>0&&<button type="button" onClick={clearAll}>{t('清除全部条件')}</button>}</div>)
+    :!rows.length?(!error&&<div className="empty"><Icon name="search"/><h3>{applied.field==='body'&&!applied.q.trim()?t('输入要在正文中查找的词句'):t('当前范围未找到记录')}</h3>{!(applied.field==='body'&&!applied.q.trim())&&<p>{applied.field==='body'?t('仅检索已索引正文，可尝试其他词句或切换元数据检索。'):sources.length===1&&sources[0]==='cnki'?t('试试其他搜索词，或放宽学位、高校与年份条件。'):appliedBoth?t('试试其他搜索词，或放宽筛选条件。'):appliedArxiv?t('试试其他搜索词，或放宽分类和年份条件。'):t('试试其他搜索词，或放宽刊会和年份条件。')}</p>}{activeCount>0&&<button type="button" onClick={clearAll}>{t('清除全部条件')}</button>}</div>)
     :<div className="paper-list">{rows.map(row=>{const checked=selectedKeys.has(row.number);
      if(row.source==='ieee'){const p=row.paper;return <article className={'paper-row'+(checked?' paper-selected':'')} data-source="ieee" key={row.number}>
       <label className="paper-selection-control"><input type="checkbox" checked={checked} disabled={busy} aria-label={t('选择论文：')+(p.title||p.number)} onChange={e=>dispatchResults({type:'select',numbers:[row.number],checked:e.target.checked})}/></label>
@@ -269,6 +277,17 @@ function UnifiedSearchPage(){
        {topView&&<MatchReasons paper={p}/>}
        {applied.field==='body'?<PassageHits paper={p} query={applied.q} terms={applied.terms} onOpen={open}/>:p.excerpt?<p className="match-excerpt"><span>{t(p.excerpt.field==='keywords'?'关键词':'摘要')}</span><Highlighted value={p.excerpt}/></p>:p.snippet&&<AbstractPreview number={p.number} preview={p.snippet} fetcher={api}/>}
        <div className="paper-meta"><button type="button" className="citation-trigger" aria-label={t('获取引用格式：')+(p.title||p.number)} onClick={()=>setCitationKeys([row.number])}><Icon name="quote"/>{t('引用')}</button><FavoriteButton target={favoriteTarget(row)} title={p.title||p.number}/>{p.resources?.[0]&&readingHref(p.resources[0])&&<a className="button resource-shortcut" href={readingHref(p.resources[0])} target="_blank" rel="noopener noreferrer"><Icon name="file"/>{localizedText(p.resources[0].label_i18n,p.resources[0].label)}<Icon name="external" className="icon-trailing"/></a>}<code className="paper-number" title={t('论文编号')}>{p.number}</code></div>
+      </div>
+     </article>;}
+     if(row.source==='cnki'){const p=row.paper;return <article className={'paper-row'+(checked?' paper-selected':'')} data-source="cnki" key={row.number}>
+      <label className="paper-selection-control"><input type="checkbox" checked={checked} disabled={busy} aria-label={t('选择论文：')+(p.title||p.cnki_id)} onChange={e=>dispatchResults({type:'select',numbers:[row.number],checked:e.target.checked})}/></label>
+      <div className="paper-body">
+       <a className="paper-title" data-copy-content="title" href={'/cnki/papers/'+p.paper_id+'?'+linkParams} onClick={remember}><ScientificTitle value={p.title}/></a>
+       {p.title_en&&<p className="cnki-title-en">{p.title_en}</p>}
+       <p className="authors">{p.author||t('未知作者')}{(p.advisors||[]).map(name=><span key={name}> · {t('导师')}：<a href={cnkiAdvisorHref(p.institution||'',name)}>{name}</a></span>)}</p>
+       <div className="paper-source"><SourceBadge source="cnki"/><span className="cnki-degree-badge">{t(p.degree==='doctoral'?'博士':p.degree==='master'?'硕士':'学位论文')}</span><span className="paper-year">{p.year||'—'}</span><p className="publication">{[p.institution,p.major].filter(Boolean).join(' · ')}</p>{p.has_fulltext&&<span className="cnki-degree-badge">{t('全文可用')}</span>}</div>
+       <AbstractPreview number={p.paper_id} preview={p.abstract||''} fetcher={async()=>({paper:{record:{abstract:p.abstract}}})}/>
+       <div className="paper-meta"><button type="button" className="citation-trigger" aria-label={t('获取引用格式：')+p.title} onClick={()=>setCitationKeys([row.number])}><Icon name="quote"/>{t('引用')}</button><FavoriteButton target={favoriteTarget(row)} title={p.title}/><code className="paper-number">{p.cnki_id}</code></div>
       </div>
      </article>;}
      const p=row.paper,href=new URLSearchParams(linkParams);if(p.requested_version)href.set('v',String(p.requested_version));
@@ -287,6 +306,6 @@ function UnifiedSearchPage(){
   </div>
  </main><SelectionCopy/><BackToTop target={browseTop}/>
  {citationKeys.length>0&&<React.Suspense fallback={<p className="hint" role="status">{t('正在生成引用…')}</p>}><CitationDialog numbers={citationKeys} fetcher={citationFetcher} filenamePrefix={citationKeys.every(key=>parsePaperKey(key).source==='arxiv')?'arxiv':'ieee'} onClose={()=>setCitationKeys([])}/></React.Suspense>}
- {downloadKeys&&<React.Suspense fallback={<p className="hint" role="status">{t('正在读取下载信息…')}</p>}><BatchDownloadDialog selected={rows.filter(row=>downloadKeys.includes(row.number)).map(row=>({number:row.number,title:row.paper.title,year:row.paper.year}))} fetcher={downloadFetcher} source={downloadKeys.every(key=>parsePaperKey(key).source==='arxiv')?'arxiv':'ieee'} onClose={()=>setDownloadKeys(null)}/></React.Suspense>}
+ {downloadKeys&&<React.Suspense fallback={<p className="hint" role="status">{t('正在读取下载信息…')}</p>}><BatchDownloadDialog selected={rows.filter(row=>downloadKeys.includes(row.number)).map(row=>({number:row.number,title:row.paper.title,year:row.paper.year??undefined}))} fetcher={downloadFetcher} source={downloadKeys.every(key=>parsePaperKey(key).source==='arxiv')?'arxiv':'ieee'} onClose={()=>setDownloadKeys(null)}/></React.Suspense>}
  </>;
 }

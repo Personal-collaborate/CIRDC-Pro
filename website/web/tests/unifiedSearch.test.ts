@@ -44,3 +44,20 @@ test('row keys keep equal numeric ids from different sources apart',()=>{
  assert.deepEqual(unavailableSources({ieee:{status:'ok',total:3},arxiv:{status:'error',total:null}}),['arxiv']);
  assert.deepEqual(unavailableSources({ieee:{status:'ok',total:3},arxiv:{status:'skipped_field',total:null}}),[]);
 });
+
+test('configured CNKI joins defaults, legacy links and source-specific filters',()=>{
+ const available=['ieee','arxiv','cnki'] as const;
+ const initial=blankFilters('25',[...available]);
+ assert.equal(initial.sources,'ieee,arxiv,cnki');
+ const legacy=filtersFromSearch('?source=cnki&advisor=王老师&institution=示例大学','25',[...available]);
+ assert.equal(legacy.sources,'cnki');
+ assert.deepEqual(fieldsFor(['cnki']),['all','title','authors','keywords','abstract','advisor','institution','major','clc']);
+ const params=requestParams({...legacy,has_fulltext:'1',degree:'doctoral',category:'cs.AR',venue:'4'},()=>[]);
+ assert.equal(params.get('advisor'),'王老师');assert.equal(params.get('has_fulltext'),'1');
+ assert.equal(params.has('category'),false);assert.equal(params.has('venue'),false);
+ const hidden=filtersFromSearch('?sources=cnki&degree=doctoral','25',['ieee','arxiv']);
+ assert.equal(hidden.sources,'ieee,arxiv');assert.equal(requestParams(hidden,()=>[]).has('degree'),false);
+ assert.deepEqual(parsePaperKey('cnki:12'),{source:'cnki',id:'12'});
+ assert.notEqual(paperKey('cnki',12),paperKey('ieee',12));
+ assert.equal(fieldOnlySource('keywords',['ieee','arxiv','cnki']),null);
+});

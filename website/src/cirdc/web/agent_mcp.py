@@ -110,6 +110,54 @@ class ResearchMCP:
                 """Read cached arXiv text with pinned render and pagination; never acquires."""
                 return await self.request(ctx,f'/papers/{paper_id}/versions/{version}/content',params={'format':format,'cursor':cursor,'render_id':render_id,'limit':limit},prefix='/api/arxiv')
 
+        if __import__('os').environ.get('CIRDC_CNKI_READER_CONFIG'):
+            @server.tool(annotations=readonly, structured_output=True)
+            async def search_cnki(ctx: Context, query: str = '', field: str = 'all', sort: str = 'relevance',
+                                  limit: int = 20, cursor: str | None = None, terms: str = 'expand',
+                                  degree: str = '', institution: str = '', advisor: str = '', major: str = '',
+                                  clc: str = '', has_fulltext: str = '', year_from: int | None = None,
+                                  year_to: int | None = None) -> dict[str, Any]:
+                """Search indexed CNKI doctoral/master theses with bilingual IC concepts; never collects."""
+                return await self.request(ctx, '/papers', params={'q': query, 'field': field, 'sort': sort,
+                    'limit': limit, 'cursor': cursor, 'terms': terms, 'degree': degree, 'institution': institution,
+                    'advisor': advisor, 'major': major, 'clc': clc, 'has_fulltext': has_fulltext,
+                    'year_from': year_from, 'year_to': year_to}, prefix='/api/cnki')
+
+            @server.tool(annotations=readonly, structured_output=True)
+            async def resolve_cnki(ctx: Context, identifier: str) -> dict[str, Any]:
+                """Resolve a CNKI DOI, catalog identifier or official detail URL in the local catalog."""
+                return await self.request(ctx, '/resolve', params={'id': identifier}, prefix='/api/cnki')
+
+            @server.tool(annotations=readonly, structured_output=True)
+            async def get_cnki_paper(ctx: Context, paper_id: int) -> dict[str, Any]:
+                """Read thesis metadata, abstract completeness and cached resource availability."""
+                return await self.request(ctx, f'/papers/{paper_id}', prefix='/api/cnki')
+
+            @server.tool(annotations=readonly, structured_output=True)
+            async def get_cnki_advisors(ctx: Context, institution: str = '', query: str = '', degree: str = '', limit: int = 30) -> dict[str, Any]:
+                """Read stored university/advisor lineage; identical names at different universities remain separate."""
+                return await self.request(ctx, '/advisors', params={'institution': institution, 'q': query,
+                    'degree': degree, 'limit': limit}, prefix='/api/cnki')
+
+            @server.tool(annotations=readonly, structured_output=True)
+            async def get_cnki_references(ctx: Context, paper_id: int, offset: int = 0, limit: int = 50,
+                                          version: str | None = None, order: int | None = None) -> dict[str, Any]:
+                """Read a pinned reference snapshot or one citation order with cross-library links."""
+                path = f'/papers/{paper_id}/references' + (f'/{order}' if order is not None else '')
+                return await self.request(ctx, path, params={'offset': offset, 'limit': limit, 'version': version}, prefix='/api/cnki')
+
+            @server.tool(annotations=readonly, structured_output=True)
+            async def get_cnki_resources(ctx: Context, paper_id: int) -> dict[str, Any]:
+                """Inspect cached original file and reading readiness; never downloads or converts."""
+                return await self.request(ctx, f'/papers/{paper_id}/resources', prefix='/api/cnki')
+
+            @server.tool(annotations=readonly, structured_output=True)
+            async def read_cnki_content(ctx: Context, paper_id: int, format: str = 'markdown', cursor: str | None = None,
+                                        version: str | None = None, limit: int = 12000) -> dict[str, Any]:
+                """Read cached, version-pinned CNKI text. Follow next_cursor; missing content stays missing."""
+                return await self.request(ctx, f'/papers/{paper_id}/content', params={'format': format,
+                    'cursor': cursor, 'version': version, 'limit': limit}, prefix='/api/cnki')
+
         def invalid_number(number):
             return {'status': 'error', 'error': 'invalid_number'} if not re.fullmatch(NUMBER, number) else None
 
@@ -124,14 +172,17 @@ class ResearchMCP:
             return await self.request(ctx, '/capabilities')
 
         @server.tool(annotations=readonly, structured_output=True)
-        async def search_unified(ctx: Context, query: str = '', sources: str = 'ieee,arxiv', field: str = 'all',
+        async def search_unified(ctx: Context, query: str = '', sources: str = '', field: str = 'all',
                                  sort: str = 'relevance', limit: int = 20, year_from: int | None = None,
                                  year_to: int | None = None, venue: str | None = None, venue_any: str | None = None,
-                                 category: str | None = None, cursor: str | None = None) -> dict[str, Any]:
-            """Search IEEE and arXiv papers together with RRF or chronological merging; never collects documents."""
+                                 category: str | None = None, cursor: str | None = None, degree: str = '',
+                                 institution: str = '', advisor: str = '', major: str = '', clc: str = '',
+                                 has_fulltext: str = '', terms: str = 'expand') -> dict[str, Any]:
+            """Search configured IEEE, arXiv and CNKI catalogs together with RRF or chronological merging; never collects documents."""
             return await self.request(ctx, '/search', params={'q': query, 'sources': sources, 'field': field,
                 'sort': sort, 'limit': limit, 'year_from': year_from, 'year_to': year_to, 'venue': venue,
-                'venue_any': venue_any, 'category': category, 'cursor': cursor})
+                'venue_any': venue_any, 'category': category, 'cursor': cursor, 'degree': degree,
+                'institution': institution, 'advisor': advisor, 'major': major, 'clc': clc, 'has_fulltext': has_fulltext, 'terms': terms})
 
         @server.tool(annotations=readonly, structured_output=True)
         async def search_papers(ctx: Context, query: str = '', field: str = 'all', sort: str = 'relevance',

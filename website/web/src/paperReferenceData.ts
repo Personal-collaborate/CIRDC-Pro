@@ -6,7 +6,9 @@ export const REFERENCE_PAGE_SIZE=50;
 export function referencesPending(state:string){return state==='queued'||state==='fetching';}
 export function shouldEnsureReferences(page:ReferencesPage){return page.state==='missing'||(page.state==='unavailable'&&page.needs_availability_check===true);}
 export function referenceCountKnown(page:ReferencesPage){return page.source_presence!=='absent'&&(page.items.length>0||['complete','no_data'].includes(page.state)||page.empty_reason==='zero_count'||!!(page.version&&page.checked_at));}
-export function referenceLink(item:PaperReference):{href:string;kind:'paper'|'scholar'}|undefined{
+export function referenceLink(item:PaperReference):{href:string;kind:'paper'|'arxiv'|'cnki'|'scholar'}|undefined{
+ if(typeof item.target_url==='string'&&/^\/(?:arxiv|cnki)\/papers\/\d+$/.test(item.target_url))return {href:item.target_url,kind:item.target_url.startsWith('/arxiv/')?'arxiv':'cnki'};
+ if(['arxiv_paper','cnki_paper'].includes(item.target_kind))return;
  if(typeof item.target_number==='string'&&/^\d{1,64}$/.test(item.target_number))return {href:'/papers/'+item.target_number,kind:'paper'};
  if(typeof item.target_url!=='string')return;
  try{
@@ -60,6 +62,18 @@ export function restoreReferenceCitations(container:HTMLElement,panelId:string,l
   if(uniqueCitationOrder([...own,...related.flatMap(other=>markers.get(other)!)])!==order)continue;
   if(related.some(other=>other.contains(node)&&uniqueCitationOrder(markers.get(other)!)===order))continue;
   node.dataset.citationOrder=String(order);node.classList.add('document-citation-link');node.classList.remove('document-reference-link');
+  node.setAttribute('aria-label',label(order));node.removeAttribute('target');
+  if(node.tagName==='A')node.setAttribute('href','#'+panelId);
+  else{node.setAttribute('role','button');node.tabIndex=0;}
+ }
+}
+
+/** Parsed documents supply explicit orders; never infer citations from plain numbers. */
+export function restoreExplicitReferenceCitations(container:HTMLElement,panelId:string,label:(order:number)=>string){
+ for(const node of container.querySelectorAll<HTMLElement>('[data-citation-order]')){
+  const marker=node.dataset.citationOrder||'',order=Number(marker);
+  if(!/^[1-9]\d*$/.test(marker)||!Number.isSafeInteger(order))continue;
+  node.classList.add('document-citation-link');node.classList.remove('document-reference-link');
   node.setAttribute('aria-label',label(order));node.removeAttribute('target');
   if(node.tagName==='A')node.setAttribute('href','#'+panelId);
   else{node.setAttribute('role','button');node.tabIndex=0;}

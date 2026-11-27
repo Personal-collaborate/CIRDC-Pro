@@ -12,7 +12,7 @@ import {restoreDocumentMathSources,labelDocumentMathSources} from './documentMat
 import {contentLabel,contentPending,shouldEnsureContent,pdfRetryable,assetsRetryable,contentReason,contentDocumentReady} from './documentStatus';
 import {ResourceFlow,queryDelay,terminal,type Feedback} from './resourceRecovery';
 import {ResourceFeedback} from './ResourceFeedback';
-import {restoreReferenceCitations} from './paperReferenceData';
+import {restoreReferenceCitations,restoreExplicitReferenceCitations} from './paperReferenceData';
 import {blockRanges,blockText,findPassage,passageBlocks,type FocusResult,type PassageFocus} from './passageLocate';
 
 type Fetcher=(path:string,method?:string,data?:unknown)=>Promise<any>;
@@ -27,7 +27,7 @@ export function arxivToc(entries:TocEntry[],arxiv:boolean){
  if(!arxiv)return entries;
  return entries.filter((entry,index)=>!(index===0&&entry.level===1)).map(entry=>entry.level>=5&&/^abstract$/i.test(entry.title.trim())?{...entry,level:2}:entry);
 }
-const sourceLabels:Record<string,string>={pdf_parse:'来源：PDF 转换',arxiv_html:'来源：arXiv HTML',arxiv_source:'来源：TeX 源码转换'};
+const sourceLabels:Record<string,string>={cnki_caj_parse:'来源：CAJ 解析',cnki_pdf_parse:'来源：PDF 转换',pdf_parse:'来源：PDF 转换',arxiv_html:'来源：arXiv HTML',arxiv_source:'来源：TeX 源码转换'};
 /** `paperSource` names where the paper comes from; arXiv adaptations follow it, whichever path produced the text. */
 export function DocumentReader({resource,fetcher,onReady,paperNumber,onReference,focus,onFocusResult,automatic=true,paperSource='ieee'}:{automatic?:boolean;paperSource?:'ieee'|'arxiv';resource?:Resource;fetcher:Fetcher;onReady?:()=>void;paperNumber?:string;onReference?:(order:number,source:HTMLElement)=>void;focus?:PassageFocus|null;onFocusResult?:(result:FocusResult)=>void}){
  const [expanded,setExpanded]=useState(true),contentId=useId();
@@ -95,7 +95,11 @@ export function DocumentReader({resource,fetcher,onReady,paperNumber,onReference
  const referenceLocale=locale();
  useEffect(()=>{if(element.current&&body)labelDocumentMathSources(element.current,t('查看公式源码'));},[body,referenceLocale]);
  useEffect(()=>{
-  if(element.current&&body&&paperNumber&&referenceCallback.current&&value?.document?.source==='ieee_html')restoreReferenceCitations(element.current,'paper-references-'+paperNumber,order=>t('查看参考文献 {n}',{n:String(order)}));
+  if(!element.current||!body||!paperNumber||!referenceCallback.current)return;
+  const source=value?.document?.source;
+  if(!['ieee_html','cnki_caj_parse','cnki_pdf_parse'].includes(source))return;
+  const restore=source==='ieee_html'?restoreReferenceCitations:restoreExplicitReferenceCitations;
+  restore(element.current,'paper-references-'+paperNumber,order=>t('查看参考文献 {n}',{n:String(order)}));
  },[body,value?.document?.source,paperNumber,referenceLocale]);
  // Large reading fonts may make an inline formula wider than the whole article.
  useEffect(()=>{
@@ -167,7 +171,7 @@ export function DocumentReader({resource,fetcher,onReady,paperNumber,onReference
  // A failed image is retried only after the catalog reports more completed assets.
  useEffect(()=>{if(!element.current)return;for(const img of element.current.querySelectorAll<HTMLImageElement>('img[data-content-asset]')){if(img.dataset.failed==='1'&&value?.document?.assets?.some((asset:any)=>asset.id===img.dataset.contentAsset&&asset.status==='ready')){delete img.dataset.failed;const url=new URL(img.src);url.searchParams.set('ready',String(value?.document?.assets_ready||0));img.src=url.toString()}}},[value?.document?.assets_ready]);
  function activateReference(target:EventTarget|null){
-  if(value?.document?.source!=='ieee_html'||!referenceCallback.current)return false;
+  if(!['ieee_html','cnki_caj_parse','cnki_pdf_parse'].includes(value?.document?.source)||!referenceCallback.current)return false;
   const node=target instanceof Element?target.closest<HTMLElement>('.document-citation-link'):null,order=Number(node?.dataset.citationOrder);
   if(!node||!Number.isSafeInteger(order)||order<1)return false;
   referenceCallback.current(order,node);return true;

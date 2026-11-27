@@ -1,0 +1,25 @@
+.cnki-page .bibliographic dd{overflow-wrap:anywhere}
+.cnki-degree-badge{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--border);background:var(--surface-2,var(--bg-subtle,transparent));color:var(--text)}
+.cnki-degree-badge.is-doctoral{border-color:var(--accent);color:var(--accent)}
+.cnki-title-en{margin:4px 0 0;font-size:14px;color:var(--muted);line-height:1.45}
+.cnki-detail-authors{margin:4px 0 0;font-size:15px;line-height:1.5;overflow-wrap:anywhere}
+.cnki-keywords{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 0}
+.cnki-keyword-chip{display:inline-flex;align-items:center;padding:2px 9px;border-radius:999px;font-size:12px;border:1px solid var(--border);background:transparent;color:var(--text);text-decoration:none;cursor:pointer}
+.cnki-keyword-chip:hover,.cnki-keyword-chip:focus-visible{border-color:var(--accent);color:var(--accent)}
+.cnki-degree-radios{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px}
+.cnki-degree-radio{display:inline-flex;align-items:center;gap:5px;font-size:13px;cursor:pointer}
+.cnki-degree-radio input{accent-color:var(--accent);margin:0}
+.cnki-abstract-preview{display:inline-block;padding:2px 8px;border:1px solid var(--border);border-radius:6px;margin:8px 0;color:var(--muted);font-size:13px;line-height:1.5}
+.cnki-fulltext-filter{display:flex;align-items:center;gap:8px}
+.cnki-fulltext-filter input{width:auto;margin:0;accent-color:var(--accent)}
+.cnki-advisors{margin-bottom:16px;overflow-wrap:anywhere}
+.cnki-advisors>summary{cursor:pointer;font-weight:600}
+.cnki-advisors-content{padding-top:10px}
+.cnki-advisor-list{list-style:none;margin:0;padding:0;display:grid;gap:12px}
+.cnki-advisor-list li{border-top:1px solid var(--border);padding-top:10px;min-width:0}
+.cnki-advisor-list p{margin:4px 0;color:var(--muted);font-size:13px}
+
+.cnki-filters .cnki-fulltext-filter{min-block-size:44px}
+.cnki-filters .cnki-advisors>summary{white-space:normal}
+.cnki-filters .cnki-advisor-list button{white-space:normal;text-align:start}
+.source-badge[data-source=cnki],.favorite-source.cnki{color:var(--accent)}

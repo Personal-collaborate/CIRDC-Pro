@@ -1,6 +1,6 @@
 ---
 name: cirdc-research
-description: Search IEEE and arXiv papers in CIRDC-Pro and read cached full text, figures, PDFs, HTML or source files. Request missing resources for a selected paper and version, and resume existing requests. Use for research and application integration, not metadata maintenance or collector administration.
+description: Search IEEE, arXiv and configured CNKI theses in CIRDC-Pro and read cached full text, figures, PDFs, HTML or source files. Request missing resources for a selected paper and version, and resume existing requests. Use for research and application integration, not metadata maintenance or collector administration.
 ---
 
 # CIRDC research access
@@ -63,8 +63,8 @@ index completion; preserve returned coverage and unavailable-index errors.
 Route an arXiv ID, version or official arXiv link to arXiv. Route IEEE article
 numbers/Xplore links to IEEE. For a general topic, use `search_unified` /
 `GET /api/agent/v1/search` (or `search-unified` in the helper) when
-`capabilities.unified_search` is true: pass `sources=ieee,arxiv` (default) or a
-single source (`ieee` / `arxiv`) to get deterministically merged results (RRF
+`capabilities.unified_search` is true: omit `sources` for configured catalogs or pass
+`sources=ieee,arxiv,cnki` / one source (`ieee` / `arxiv` / `cnki`) to get deterministically merged results (RRF
 for keyword relevance, chronological for year/browse) with explicit `source`
 tags, per-source status/totals, and `source_notes` for source-specific fields.
 If an older site omits `unified_search`, fall back to searching each enabled
@@ -82,6 +82,24 @@ receipt is not pending. Source retries are bounded, unlike IEEE source recovery.
 Never translate an arXiv identifier into an IEEE article number or use the IEEE
 `get_pdf` helper for arXiv. Cite both `paper_version` and `render_id` for arXiv
 body evidence. Metadata search is not full-text search.
+
+## CNKI doctoral and master theses
+
+Use CNKI only when `capabilities.sources.cnki.enabled` is true. CNKI has its own
+internal `paper_id`; never pass it to IEEE or arXiv tools. Resolve an official CNKI
+URL, thesis DOI or catalog identifier with `resolve_cnki` / `cnki-resolve`.
+Search with `search_cnki` / `cnki-search`, read metadata with `get_cnki_paper` /
+`cnki-paper`, and distinguish `abstract_state=preview` from a complete abstract.
+Read references and university/advisor lineage with `get_cnki_references` and
+`get_cnki_advisors`. Keep the institution with an advisor name to avoid merging
+people at different universities.
+
+Inspect `get_cnki_resources` / `cnki-resources`, then read cached text using
+`read_cnki_content` / `cnki-read`. Follow `next_cursor` with its pinned `version`,
+and cite `cnki_id`, `paper_id`, version and section. File readiness and reading
+readiness are independent. All CNKI tools are read-only: missing text stays
+missing; no ensure, conversion, download queue or CAPTCHA bypass is provided.
+See [CNKI access and examples](references/cnki.md).
 
 ## IEEE workflow (existing clients remain compatible)
 

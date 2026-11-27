@@ -14,6 +14,7 @@ from urllib.request import Request, urlopen
 
 PREFIX = "/api/agent/v1"
 ARXIV_PREFIX = "/api/arxiv"
+CNKI_PREFIX = "/api/cnki"
 
 
 class ClientError(Exception):
@@ -95,8 +96,10 @@ class Client:
         return value
 
     def request(self, path, data=None, params=None, method=None, timeout=45, *, prefix=PREFIX):
-        if prefix not in (PREFIX, ARXIV_PREFIX):
+        if prefix not in (PREFIX, ARXIV_PREFIX, CNKI_PREFIX):
             raise ClientError({"error": "invalid_api_prefix"})
+        if prefix == CNKI_PREFIX and (data is not None or method not in (None, "GET", "HEAD")):
+            raise ClientError({"error": "cnki_read_only"})
         url = self.base_url + prefix + path
         if params:
             url += "?" + urlencode({k: v for k, v in params.items() if v is not None and v != ""})
@@ -320,6 +323,32 @@ class Client:
     def search_unified(self, query="", **filters):
         return self.request("/search", params={"q": query, **filters})
 
+    def cnki_search(self, query="", **filters):
+        return self.request("/papers", params={"q": query, **filters}, prefix=CNKI_PREFIX)
+
+    def cnki_resolve(self, identifier):
+        return self.request("/resolve", params={"id": identifier}, prefix=CNKI_PREFIX)
+
+    def cnki_paper(self, paper_id):
+        return self.request("/papers/" + self.number(paper_id), prefix=CNKI_PREFIX)
+
+    def cnki_advisors(self, institution="", query="", degree="", limit=30):
+        return self.request("/advisors", params={"institution": institution, "q": query, "degree": degree, "limit": limit}, prefix=CNKI_PREFIX)
+
+    def cnki_references(self, paper_id, offset=0, limit=50, version=None, order=None):
+        suffix = "/" + str(order) if order is not None else ""
+        if order is not None and order < 1:
+            raise ClientError({"error": "invalid_reference_order"})
+        return self.request("/papers/" + self.number(paper_id) + "/references" + suffix,
+            params={"offset": offset, "limit": limit, "version": version}, prefix=CNKI_PREFIX)
+
+    def cnki_resources(self, paper_id):
+        return self.request("/papers/" + self.number(paper_id) + "/resources", prefix=CNKI_PREFIX)
+
+    def cnki_read(self, paper_id, format="markdown", cursor=None, version=None, limit=12000):
+        return self.request("/papers/" + self.number(paper_id) + "/content",
+            params={"format": format, "cursor": cursor, "version": version, "limit": limit}, prefix=CNKI_PREFIX)
+
     @staticmethod
     def number(value):
         if not isinstance(value, str) or not re.fullmatch("[0-9]{1,64}", value):
@@ -486,10 +515,10 @@ def main(argv=None):
     arxiv_status.add_argument("request_id")
     arxiv_status.add_argument("--wait-seconds", type=float, default=0)
     unified = commands.add_parser(
-        "search-unified", help="Search IEEE and arXiv together with RRF/chronological merging"
+        "search-unified", help="Search configured IEEE, arXiv and CNKI catalogs with RRF/chronological merging"
     )
     unified.add_argument("query", nargs="?", default="")
-    unified.add_argument("--sources", default="ieee,arxiv")
+    unified.add_argument("--sources")
     unified.add_argument("--field", default="all")
     unified.add_argument("--sort")
     unified.add_argument("--limit", type=int, default=20)
@@ -499,6 +528,33 @@ def main(argv=None):
     unified.add_argument("--venue-any")
     unified.add_argument("--category")
     unified.add_argument("--cursor")
+    for flag in ("degree", "institution", "advisor", "major", "clc", "has-fulltext", "terms"):
+        unified.add_argument("--" + flag)
+    cnki_search = commands.add_parser("cnki-search", help="Read-only bilingual thesis search")
+    cnki_search.add_argument("query", nargs="?", default="")
+    for flag in ("field", "sort", "cursor", "degree", "institution", "advisor", "major", "clc", "has-fulltext", "terms"):
+        cnki_search.add_argument("--" + flag)
+    for flag in ("limit", "year-from", "year-to"):
+        cnki_search.add_argument("--" + flag, type=int)
+    commands.add_parser("cnki-resolve").add_argument("identifier")
+    commands.add_parser("cnki-paper").add_argument("paper_id")
+    commands.add_parser("cnki-resources").add_argument("paper_id")
+    lineage = commands.add_parser("cnki-advisors")
+    for flag in ("institution", "query", "degree"):
+        lineage.add_argument("--" + flag, default="")
+    lineage.add_argument("--limit", type=int, default=30)
+    refs = commands.add_parser("cnki-references")
+    refs.add_argument("paper_id")
+    refs.add_argument("--version")
+    refs.add_argument("--order", type=int)
+    refs.add_argument("--offset", type=int, default=0)
+    refs.add_argument("--limit", type=int, default=50)
+    cnki_read = commands.add_parser("cnki-read")
+    cnki_read.add_argument("paper_id")
+    cnki_read.add_argument("--format", choices=["markdown", "text", "html"], default="markdown")
+    cnki_read.add_argument("--cursor")
+    cnki_read.add_argument("--version")
+    cnki_read.add_argument("--limit", type=int, default=12000)
     updates = commands.add_parser(
         "updates", help="Check releases or defer/skip/disable update prompts; never installs"
     )

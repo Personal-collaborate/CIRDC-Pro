@@ -22,7 +22,7 @@ from .settings import state_dir
 
 THEMES = frozenset(('system', 'classic-green', 'plain-white', 'graphite', 'paper', 'midnight', 'lavender'))
 LANGUAGES = frozenset(('zh', 'en'))
-SOURCES = ('ieee', 'arxiv')
+SOURCES = ('ieee', 'arxiv', 'cnki')
 LATEST = -1
 ARCHIVE_LIMIT = 100
 ARCHIVE_SECONDS = 3600
@@ -45,6 +45,9 @@ class Directory:
     def arxiv(self, paper_id):
         """The arXiv paper with its observed versions, or None."""
         raise NotImplementedError
+
+    def cnki(self, paper_id):
+        return None
 
     def pdf_route(self, source, paper_id, version):
         """This application's read-only route for the cached PDF, or None when none is linked."""
@@ -114,6 +117,11 @@ class Personal:
                 if not paper:
                     raise LookupError('paper_not_found')
                 result.append((source, paper_id, 0, paper_id, paper.get('title') or '', paper.get('year')))
+            elif source == 'cnki':
+                paper = self.directory.cnki(paper_id)
+                if not paper:
+                    raise LookupError('paper_not_found')
+                result.append((source, paper_id, 0, paper['cnki_id'], paper.get('title') or '', paper.get('degree_year')))
             else:
                 paper = self.directory.arxiv(paper_id)
                 observed = [v['version'] for v in (paper or {}).get('versions') or []]
@@ -196,7 +204,7 @@ class Personal:
         rows = rows[:limit]
         self.annotate(rows)
         return {'items': rows, 'next_cursor': rows[-1]['id'] if more else None,
-                'counts': {name: counts.get(name, 0) for name in SOURCES}, 'total': sum(counts.values())}
+                'counts': {name: counts.get(name, 0) for name in SOURCES if name != 'cnki' or counts.get(name) or getattr(self.directory, 'cnki_catalog', None) is not None}, 'total': sum(counts.values())}
 
     def annotate(self, rows):
         """Current readability of each favorite; a missing paper or version keeps the saved entry."""
@@ -214,6 +222,16 @@ class Personal:
                     row['title'] = found[row['paper_id']].get('title') or row['title']
                 else:
                     row['status'] = 'paper_missing'
+                continue
+            if row['source'] == 'cnki':
+                try:
+                    paper = self.directory.cnki(row['paper_id'])
+                except Exception:
+                    row['status'] = 'unavailable'
+                    continue
+                row['status'] = 'ok' if paper else 'paper_missing'
+                if paper:
+                    row['title'] = paper.get('title') or row['title']
                 continue
             try:
                 paper = self.directory.arxiv(row['paper_id'])

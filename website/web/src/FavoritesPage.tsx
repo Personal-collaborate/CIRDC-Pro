@@ -9,18 +9,18 @@ import {resultSelection} from './resultSelection';
 import {forgetFavorites} from './favorites';
 const FavoriteArchiveDialog=lazy(()=>import('./FavoriteArchiveDialog'));
 
-export type FavoriteRow={number:string;id:number;source:'ieee'|'arxiv';paper_id:string;version:number;identifier:string;title:string;year:number|null;created:number;status:string;latest_version?:number};
-type Source=''|'ieee'|'arxiv';
+export type FavoriteRow={number:string;id:number;source:'ieee'|'arxiv'|'cnki';paper_id:string;version:number;identifier:string;title:string;year:number|null;created:number;status:string;latest_version?:number};
+type Source=''|'ieee'|'arxiv'|'cnki';
 const ARCHIVE_LIMIT=100;
 const statusLabels:Record<string,string>={paper_missing:'论文暂不可读取',version_missing:'该版本暂不可读取',unavailable:'目录暂时不可用'};
-function sourceFromURL():Source{const value=new URLSearchParams(location.search).get('source');return value==='ieee'||value==='arxiv'?value:'';}
-function href(row:FavoriteRow){return row.source==='ieee'?'/papers/'+row.paper_id:'/arxiv/papers/'+row.paper_id+'?'+new URLSearchParams({v:String(row.version)});}
+function sourceFromURL():Source{const value=new URLSearchParams(location.search).get('source');return value==='ieee'||value==='arxiv'||value==='cnki'?value:'';}
+function href(row:FavoriteRow){return row.source==='cnki'?'/cnki/papers/'+row.paper_id:row.source==='ieee'?'/papers/'+row.paper_id:'/arxiv/papers/'+row.paper_id+'?'+new URLSearchParams({v:String(row.version)});}
 
 /** Saved papers, newest first. Selection belongs to the loaded rows of the current filter only. */
 export default function FavoritesPage(){
  useLanguage();
  const [source,setSource]=useState<Source>(sourceFromURL),[results,dispatch]=useReducer(resultSelection<FavoriteRow>,{rows:[],selected:[]});
- const [cursor,setCursor]=useState<number|null>(null),[counts,setCounts]=useState<{ieee:number;arxiv:number}|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState('');
+ const [cursor,setCursor]=useState<number|null>(null),[counts,setCounts]=useState<{ieee:number;arxiv:number;cnki?:number}|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState('');
  const [confirming,setConfirming]=useState(false),[archive,setArchive]=useState<FavoriteRow[]|null>(null),[notice,setNotice]=useState('');
  const generation=useRef(0),heading=useRef<HTMLHeadingElement>(null);
  const {rows,selected}=results,chosen=rows.filter(row=>selected.includes(row.number));
@@ -40,8 +40,8 @@ export default function FavoritesPage(){
   try{const {removed}=await api('/api/me/favorites/remove','POST',{ids:chosen.map(row=>row.id)});forgetFavorites();setNotice(t('已取消收藏 {n} 篇。',{n:removed}));setConfirming(false);await load(source);heading.current?.focus();}
   catch(e){setError((e as Error).message);setBusy(false);}
  }
- const total=counts?counts.ieee+counts.arxiv:null,tooMany=chosen.length>ARCHIVE_LIMIT;
- const tabs:[Source,string,number|undefined][]=[['',t('全部'),total??undefined],['ieee','IEEE',counts?.ieee],['arxiv','arXiv',counts?.arxiv]];
+ const total=counts?counts.ieee+counts.arxiv+(counts.cnki||0):null,tooMany=chosen.length>ARCHIVE_LIMIT;
+ const tabs:[Source,string,number|undefined][]=[['',t('全部'),total??undefined],['ieee','IEEE',counts?.ieee],['arxiv','arXiv',counts?.arxiv],...(counts?.cnki!==undefined?[['cnki',t('知网硕博'),counts.cnki] as [Source,string,number]]:[])];
  return <><main id="main" className="workspace personal-page favorites-page">
   <header className="personal-heading"><span className="eyebrow">{t('FAVORITES')}</span><h1 ref={heading} tabIndex={-1}>{t('我的收藏')}</h1></header>
   <nav className="favorite-filters" aria-label={t('按来源筛选收藏')}>{tabs.map(([value,label,count])=><button type="button" key={value||'all'} aria-pressed={source===value} onClick={()=>filter(value)}>{label}{count!==undefined&&<span className="count-badge">{fmt(count)}</span>}</button>)}</nav>
@@ -60,7 +60,7 @@ export default function FavoritesPage(){
     <label className="paper-selection-control"><input type="checkbox" checked={selected.includes(row.number)} disabled={busy} aria-label={t('选择论文：')+(row.title||row.identifier)} onChange={e=>{setConfirming(false);dispatch({type:'select',numbers:[row.number],checked:e.target.checked});}}/></label>
     <div className="paper-body">
      <a className="paper-title" href={href(row)}><ScientificTitle value={row.title} fallback={row.identifier}/></a>
-     <div className="favorite-meta"><span className={'favorite-source '+row.source}>{row.source==='ieee'?'IEEE':'arXiv'}</span><code className="paper-number">{row.source==='arxiv'?row.identifier+'v'+row.version:row.identifier}</code>{row.year&&<span className="paper-year">{row.year}</span>}
+     <div className="favorite-meta"><span className={'favorite-source '+row.source}>{row.source==='cnki'?t('知网硕博'):row.source==='ieee'?'IEEE':'arXiv'}</span><code className="paper-number">{row.source==='arxiv'?row.identifier+'v'+row.version:row.identifier}</code>{row.year&&<span className="paper-year">{row.year}</span>}
       {row.status!=='ok'&&<span className="badge failed">{t(statusLabels[row.status]||row.status)}</span>}
       {row.source==='arxiv'&&row.latest_version&&row.latest_version>row.version&&<a className="favorite-newer" href={'/arxiv/papers/'+row.paper_id+'?'+new URLSearchParams({v:String(row.latest_version)})}>{t('有更新版本 v{v}',{v:String(row.latest_version)})}</a>}
       <span className="favorite-saved">{t('收藏于 {date}',{date:new Date(row.created*1000).toLocaleDateString(locale())})}</span></div>
