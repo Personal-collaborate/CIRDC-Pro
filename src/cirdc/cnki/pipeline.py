@@ -144,12 +144,15 @@ def _publish(store, *, reindex=True, publish_jsonl=True):
 
 def _sync(store, *, reindex=True, publish_jsonl=True):
     scanned = skipped = changed = imported = 0
+    catalog_path, catalog = shards._load_catalog(store.config)
+    catalog_changed = False
     # Keep committed pending metadata authoritative while ingesting any newer source snapshots.
     pending = {row['id']: json.loads(row['document']) for row in
                store.query(f'SELECT id,document FROM {store.table} WHERE shard_dirty=1')}
     for path, snapshot in shards.snapshots(store.config):
         scanned += 1
-        shards._registry(store.config, snapshot)
+        if shards._register(catalog, snapshot):
+            catalog_changed = True
         digest = hashlib.sha256(shards.safe_path(store.config, path).read_bytes()).hexdigest()
         prior = store.query('SELECT sha256 FROM manifests WHERE path=%s', (path,))
         if prior and prior[0]['sha256'] == digest:
@@ -175,6 +178,8 @@ def _sync(store, *, reindex=True, publish_jsonl=True):
                 imported += 1
                 changed += int(res['changed'])
             store.record_manifest(path, snapshot, digest)
+    if catalog_changed:
+        shards.atomic_json(catalog_path, catalog)
     rewritten = _writeback(store)
     idx, exported = _publish(store, reindex=reindex, publish_jsonl=publish_jsonl)
     return dict(status='complete', mode='local_preview' if store.is_local else 'mysql',
@@ -205,6 +210,29 @@ def sync_mysql(store, *, reindex=True, publish_jsonl=True):
     except Exception as exc:
         store.error(job_id, 'sync_failed', {'exception_type': type(exc).__name__})
         raise
+
+
+def seed_shards_local(config, preset='ic-core', *, page_size=50, sync=True):
+    result = shards.seed_preset(config, preset, page_size=page_size)
+    return {**result, **sync_local(config)} if sync else result
+
+
+def seed_shards_mysql(store, preset='ic-core', *, page_size=50, sync=True):
+    result = shards.seed_preset(store.config, preset, page_size=page_size)
+    return {**result, **sync_mysql(store)} if sync else result
+
+
+def ingest_export_local(config, source, fmt='auto', *, allow_short_batch=False, short_reason=None):
+    routed = shards.route_export(config, source, fmt=fmt, allow_short_batch=allow_short_batch, short_reason=short_reason)
+    return {**sync_local(config), 'routing': routed, 'imported': routed['records']}
+
+
+def ingest_export_mysql(store, source, fmt='auto', *, allow_short_batch=False, short_reason=None,
+                        reindex=True, publish_jsonl=True):
+    routed = shards.route_export(store.config, source, fmt=fmt,
+                                  allow_short_batch=allow_short_batch, short_reason=short_reason)
+    synced = sync_mysql(store, reindex=reindex, publish_jsonl=publish_jsonl)
+    return {**synced, 'routing': routed, 'imported': routed['records']}
 
 
 def import_local(config, target, fmt='auto'):

@@ -70,8 +70,9 @@ source/range does not duplicate its batch ledger or papers. Conflicting totals
 and page sizes require explicit replanning before ingestion; populated shard
 plans cannot have their totals silently changed.
 
-Coverage states are `partial`, `complete`, `source_no_data` (confirmed zero)
-and `split` (over 6000). Closure requires all expected intervals and at least
+Coverage states are `pending` (unprobed and empty), `partial`, `complete`,
+`source_no_data` (confirmed zero) and `split` (over 6000).
+Closure requires all expected intervals and at least
 one unique paper. A `split` parent refuses ingestion. Register child plans
 using a finer CLC key or an issue-specific safe key and query description,
 with `--parent PARENT_SHARD_ID`; each leaf must contain at most 6000 items.
@@ -84,6 +85,36 @@ previous version in sibling `.backups/`, then uses `os.replace` and a directory
 flush. A dataset writer lock serializes internal commands. Read-only status does
 not initialize a database or resume work. An interrupted registry update is
 reconciled from the authoritative shard snapshots on the next sync.
+
+### IC core preset and routed exports
+
+```sh
+sh tools/cnki --config private/cnki.json seed-shards --preset ic-core --sync
+sh tools/cnki --config private/cnki.json ingest-export exports/CDFD_TN43_2025_0001-0002_of_0005.jsonl
+sh tools/cnki --config private/cnki.json ingest-export exports/CNKI-drop.xml --local
+```
+
+`ic-core` seeds 552 shards across 23 CLC keys (7 under TN4, 6 under TN3 and
+10 under TN7), doctoral and master's databases, and the years 2015–2026.
+Unprobed plans have `expected_total: null`. Reseeding preserves observed totals,
+records and covered intervals. `--sync` publishes plans to database manifests.
+Use the same `--page-size` (default 50) when reseeding existing plans.
+
+`ingest-export` routes a numbered filename of the form
+`DB_[SCOPE_TYPE_]SCOPE_KEY_YEAR_START-END_of_TOTAL.ext` as a precise batch.
+Omit the scope type for CLC. The numbered range and total drive item and page
+coverage, with the same validation and short-batch options as `stage-batch`.
+
+For other filenames, routing uses each record's database and degree year.
+An IC core CLC prefix takes priority (for example, `TN432` routes to
+`TN43`), followed by a general CLC code, a usable unit code, or
+`ADHOC/default`. The engine retains original bytes and record-level evidence
+references. CLC and UNIT drops leave source totals and page coverage intact.
+UNIT keys longer than 32 characters remain in the canonical document and
+SQLite mirror. The MySQL indexed unit column is empty for those records.
+ADHOC coverage describes the imported set. Ingest runs incremental sync after
+routing. Use `--local` for SQLite. MySQL accepts `--no-index` and
+`--no-export` to defer publication.
 
 ## Four-level identity and abstract quality
 

@@ -132,6 +132,9 @@ class Store:
                    'institution', 'major', 'degree_year', 'clc_codes', 'keywords', 'abstract',
                    'abstract_en', 'abstract_state', 'keywords_state', 'doi', 'cnki_url')
         values = {key: doc.get(key) for key in columns}
+        # Keep long routing keys in the document and SQLite mirror. MySQL's pinned column holds 32 characters.
+        if not self.is_local and len(values['unit_code'] or '') > 32:
+            values['unit_code'] = None
         for key in ('advisors', 'clc_codes'):
             values[key] = '; '.join(doc.get(key) or []) or None
         keywords = list(doc.get('keywords') or [])
