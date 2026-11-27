@@ -241,6 +241,10 @@ def normalize(raw, *, source, raw_ref, raw_hash, trust_abstract_state=False):
     if not doi_suffix and filename and re.fullmatch(r'd\.cnki\.[a-z0-9]+\.\d{4}\.[a-z0-9]+', filename, re.I):
         doi_suffix = filename.lower()
         unit_code = doi_suffix.split('.')[2]
+    if not unit_code:
+        supplied_unit = clean_text(raw.get('unit_code'))
+        if re.fullmatch(r'[A-Za-z0-9._-]{1,64}', supplied_unit) and supplied_unit not in ('.', '..'):
+            unit_code = supplied_unit.lower()
     if not kns_filename and filename and not filename.lower().startswith('d.cnki.'):
         kns_filename = filename.lower()
     fingerprint = hashlib.sha256('|'.join([

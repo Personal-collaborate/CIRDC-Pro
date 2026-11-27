@@ -25,6 +25,14 @@ def _diagnostic(exc):
     return result
 
 
+def _ensure_local_identity(config, path):
+    if not config.get('database_id'):
+        from cirdc.profiles import save_private
+        config.pop('_path', None)
+        config['database_id'] = str(uuid.uuid4())
+        save_private(path, config, overwrite=True)
+
+
 def status(config):
     result = {
         'database': {'status': 'awaiting_provisioning' if config.get('mysql') else 'local_preview_only'},
@@ -97,6 +105,19 @@ def main(argv=None):
     batch_cmd.add_argument('--short-reason')
     shard_status_cmd = sub.add_parser('shard-status')
     shard_status_cmd.add_argument('shard', nargs='?')
+    seed_cmd = sub.add_parser('seed-shards')
+    seed_cmd.add_argument('--preset', default='ic-core')
+    seed_cmd.add_argument('--page-size', type=int, default=50)
+    seed_cmd.add_argument('--sync', action='store_true')
+    seed_cmd.add_argument('--local', dest='local_preview', action='store_true')
+    ingest_cmd = sub.add_parser('ingest-export')
+    ingest_cmd.add_argument('source')
+    ingest_cmd.add_argument('--format', choices=SUPPORTED_FORMATS, default='auto')
+    ingest_cmd.add_argument('--local', dest='local_preview', action='store_true')
+    ingest_cmd.add_argument('--allow-short-batch', action='store_true')
+    ingest_cmd.add_argument('--short-reason')
+    ingest_cmd.add_argument('--no-index', action='store_true')
+    ingest_cmd.add_argument('--no-export', action='store_true')
     reference_cmd = sub.add_parser('references')
     reference_sub = reference_cmd.add_subparsers(dest='reference_command', required=True)
     for name in ('read', 'status'):
@@ -146,6 +167,30 @@ def main(argv=None):
                                        allow_short_batch=args.allow_short_batch, short_reason=args.short_reason)
         elif args.command == 'shard-status':
             value = shards.status(config, args.shard)
+        elif args.command in ('seed-shards', 'ingest-export'):
+            preview = args.local_preview or config.get('mode') == 'local_preview' or not config.get('mysql')
+            if preview:
+                if args.command == 'seed-shards':
+                    if args.sync:
+                        _ensure_local_identity(config, args.config)
+                    value = pipeline.seed_shards_local(config, args.preset, page_size=args.page_size, sync=args.sync)
+                else:
+                    _ensure_local_identity(config, args.config)
+                    value = pipeline.ingest_export_local(config, args.source, fmt=args.format,
+                                                         allow_short_batch=args.allow_short_batch,
+                                                         short_reason=args.short_reason)
+            else:
+                store = Store(load(args.config, database=True))
+                try:
+                    if args.command == 'seed-shards':
+                        value = pipeline.seed_shards_mysql(store, args.preset, page_size=args.page_size, sync=args.sync)
+                    else:
+                        value = pipeline.ingest_export_mysql(
+                            store, args.source, fmt=args.format, allow_short_batch=args.allow_short_batch,
+                            short_reason=args.short_reason, reindex=not args.no_index, publish_jsonl=not args.no_export,
+                        )
+                finally:
+                    store.close()
         elif args.command == 'status':
             value = status(config)
         elif args.command == 'initialize':
@@ -194,11 +239,7 @@ def main(argv=None):
                 print(json.dumps(value, ensure_ascii=False, default=str))
                 return 2
         elif args.command in ('import-local', 'sync-local', 'enrich-local'):
-            if not config.get('database_id'):
-                from cirdc.profiles import save_private
-                config.pop('_path', None)
-                config['database_id'] = str(uuid.uuid4())
-                save_private(args.config, config, overwrite=True)
+            _ensure_local_identity(config, args.config)
             if args.command == 'import-local':
                 value = import_local(config, args.source, fmt=args.format)
             elif args.command == 'sync-local':

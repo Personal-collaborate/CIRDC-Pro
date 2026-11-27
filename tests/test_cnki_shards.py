@@ -100,6 +100,127 @@ def test_missing_intervals_overlap_replay_and_evidence(config, tmp_path):
     assert list((target.parent / '.backups').iterdir())
 
 
+def test_seed_preset_ic_core_552_shards_and_idempotency(config, tmp_path):
+    keys = (
+        'TN40', 'TN41', 'TN42', 'TN43', 'TN45', 'TN47', 'TN49',
+        'TN30', 'TN31', 'TN32', 'TN36', 'TN37', 'TN38',
+        'TN70', 'TN71', 'TN72', 'TN73', 'TN74', 'TN75', 'TN76', 'TN77', 'TN78', 'TN79',
+    )
+    expected = {f'{db}/CLC/{key}/{year}' for db in ('CDFD', 'CMFD') for key in keys for year in range(2015, 2027)}
+    with pytest.raises(ValueError, match='unknown_shard_preset'):
+        shards.seed_preset(config, 'unknown')
+    with pytest.raises(ValueError, match='invalid_shard_plan'):
+        shards.seed_preset(config, page_size=51)
+    seeded = shards.seed_preset(config)
+    assert seeded == {'preset': 'ic-core', 'planned_total': 552, 'created': 552, 'existing': 0,
+                      'status_counts': {'pending': 552}}
+    catalog = shards.status(config)['shards']
+    assert catalog.keys() == expected
+    assert all(row['status'] == 'pending' and row['expected_total'] is None and
+               row['missing_item_ranges'] == row['missing_page_ranges'] == [] for row in catalog.values())
+    partial, complete = 'CDFD/CLC/TN43/2026', 'CDFD/CLC/TN38/2026'
+    source = export_file(tmp_path, [record()])
+    with pytest.raises(ValueError, match='expected_total_required'):
+        shards.stage_batch(config, source, partial, '1-1')
+    shards.stage_batch(config, source, partial, '1-1', expected_total=5)
+    shards.stage_batch(config, source, complete, '1-1', expected_total=1)
+    before = shards.status(config)
+    replay = pipeline.seed_shards_local(config)
+    assert (replay['created'], replay['existing'], replay['synced']) == (0, 552, 552)
+    assert replay['status_counts'] == {'pending': 550, 'partial': 1, 'complete': 1}
+    assert shards.status(config) == before
+    assert len(shards.read(config, partial)['records']) == 1
+    manifests = {row['shard_id']: row for row in local_rows(config, 'manifests')}
+    assert manifests.keys() == expected
+    assert manifests[partial]['expected_total'] == 5
+    assert manifests[complete]['coverage_status'] == 'complete'
+    assert manifests['CMFD/CLC/TN79/2015']['coverage_status'] == 'pending'
+    assert manifests['CMFD/CLC/TN79/2015']['expected_total'] is None
+    assert pipeline.seed_shards_local(config)['skipped'] == 552
+
+
+def test_route_export_precise_and_auto_modes(config, tmp_path):
+    clc, unit, adhoc = 'CDFD/CLC/TN43/2025', 'CMFD/UNIT/ghnsu/2025', 'CDFD/ADHOC/default/2025'
+    assert shards.plan(config, clc)['coverage']['status'] == 'pending'
+    precise = export_file(tmp_path, [dict(record(n), degree_year=2025) for n in (1, 2)],
+                          'CDFD_TN43_2025_0001-0002_of_0005.jsonl')
+    first = shards.route_export(config, precise)
+    assert (first['mode'], first['shards'], first['records']) == ('precise_batch', [clc], 2)
+    assert first['coverage']['status'] == 'partial'
+    assert first['coverage']['missing_item_ranges'] == ['3-5']
+    assert first['coverage']['missing_page_ranges'] == ['1-1']
+    drop = export_file(tmp_path, [
+        dict(record(3), title='Resonator thesis', degree_year=2025, clc_codes=['O123', ' tn432 ']),
+        dict(record(4), title='Oscillator thesis', degree_year=2025, degree='master', unit_code='GHNSU'),
+        dict(record(5), title='Converter thesis', degree_year=2025),
+    ], 'CNKI-20261127.jsonl')
+    result = pipeline.ingest_export_local(config, drop)
+    assert result['routing'] == {'mode': 'auto_route', 'shards': sorted([clc, unit, adhoc]), 'records': 3}
+    assert result['imported'] == 3 and result['index']['documents'] == 5
+    for ordinal, (shard_id, term) in enumerate(((clc, 'resonator'), (unit, 'oscillator'), (adhoc, 'converter')), 1):
+        snapshot = shards.read(config, shard_id)
+        batch = snapshot['coverage']['batches'][-1]
+        assert batch['routing_mode'] == 'auto_route'
+        assert batch['covered_item_range'] == ([1, 1] if shard_id == adhoc else None)
+        evidence = shards.safe_path(config, batch['evidence_ref'])
+        assert evidence.read_bytes() == drop.read_bytes()
+        assert batch['sha256'] == hashlib.sha256(drop.read_bytes()).hexdigest()
+        assert snapshot['records'][-1]['raw_ref'] == f"{batch['evidence_ref']}#line={ordinal}"
+        assert len(index.search(config, term, field='title')['results']) == 1
+    assert shards.status(config, clc)['coverage']['missing_item_ranges'] == ['3-5']
+    assert shards.status(config, unit)['coverage']['expected_total'] is None
+    assert shards.status(config, unit)['coverage']['status'] == 'partial'
+    assert shards.status(config, adhoc)['coverage']['status'] == 'complete'
+    assert pipeline.ingest_export_local(config, drop)['skipped'] == 3
+    assert shards.route_export(config, precise)['records'] == 2
+    assert len(shards.status(config, clc)['coverage']['batches']) == 2
+    probed = shards.plan(config, unit, 3)
+    assert probed['coverage']['missing_item_ranges'] == ['1-3']
+    assert shards.plan(config, unit, 4)['coverage']['missing_item_ranges'] == ['1-4']
+    with pytest.raises(ValueError, match='expected_total_conflict'):
+        shards.plan(config, clc, 6)
+
+
+@pytest.mark.parametrize(('name', 'contents', 'shard_id', 'fmt'), [
+    ('my-copy.xml', ('<Bibliographies><Bibliography><PrimaryTitle><Title>Filter thesis</Title></PrimaryTitle>'
+                     '<Degree>master</Degree><Year>2024</Year><CLC>TN382</CLC></Bibliography></Bibliographies>'),
+     'CMFD/CLC/TN38/2024', 'notefirst'),
+    ('my-copy.txt', 'RT Dissertation/Thesis\nT1 Filter thesis\nCL 博士\nCL O123.4\nYR 2024\n',
+     'CDFD/CLC/O123/2024', 'refworks'),
+    ('my-copy.csv', 'title,degree,unit_code\nFilter thesis,master,GHNSU\n',
+     'CMFD/UNIT/ghnsu/0000', 'csv'),
+])
+def test_route_export_drop_in_formats(config, tmp_path, name, contents, shard_id, fmt):
+    source = tmp_path / name
+    source.write_text(contents, encoding='utf-8')
+    assert shards.route_export(config, source)['shards'] == [shard_id]
+    batch = shards.read(config, shard_id)['coverage']['batches'][0]
+    assert batch['format'] == fmt
+    assert shards.safe_path(config, batch['evidence_ref']).read_bytes() == source.read_bytes()
+
+
+def test_cli_seed_shards_and_ingest_export(config, tmp_path, monkeypatch, capsys):
+    from cirdc.cnki import __main__ as cli
+
+    def load_local(path, *, database=False):
+        assert not database
+        return {**config, 'mysql': {'database': 'unused'}}
+
+    monkeypatch.setattr(cli, 'load', load_local)
+    args = ['--config', 'private.json']
+    assert cli.main([*args, 'seed-shards', '--local', '--page-size', '25']) == 0
+    assert json.loads(capsys.readouterr().out)['created'] == 552
+    assert not Path(config['index_path']).exists()
+    assert cli.main([*args, 'seed-shards', '--local', '--page-size', '25', '--sync']) == 0
+    assert json.loads(capsys.readouterr().out)['synced'] == 552
+    source = export_file(tmp_path, [record()], 'cdfd_clc_tn43_2026_0001-0001_of_0001.jsonl')
+    assert cli.main([*args, 'ingest-export', str(source), '--local', '--format', 'jsonl']) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result['routing']['coverage']['status'] == 'complete'
+    assert result['routing']['coverage']['page_size'] == 25
+    assert result['imported'] == 1 and result['synced'] == 1
+
+
 def test_short_batch_rejected_and_explicit_short_stays_partial(config, tmp_path):
     shards.plan(config, SHARD, 5)
     source = export_file(tmp_path, [record(1)])
@@ -403,6 +524,37 @@ def test_mysql_schema_sync_enrich_and_mirror(config, tmp_path, mysql_options, mo
         store.close()
     capsys.readouterr()
 
+    assert cli.main(['--config', 'private.json', 'seed-shards', '--preset', 'ic-core', '--sync']) == 0
+    seeded = json.loads(capsys.readouterr().out)
+    assert seeded['created'] == seeded['synced'] == 552
+    assert seeded['status_counts'] == {'pending': 552}
+    long_unit = 'unit-' + 'x' * 59
+    source = export_file(tmp_path, [record(2, clc_codes=['TN432']), record(3, unit_code=long_unit)],
+                         'arbitrary-drop.jsonl')
+    assert cli.main(['--config', 'private.json', 'ingest-export', str(source)]) == 0
+    ingested = json.loads(capsys.readouterr().out)
+    routed_shard = 'CDFD/CLC/TN43/2026'
+    unit_shard = f'CDFD/UNIT/{long_unit}/2026'
+    assert ingested['routing'] == {'mode': 'auto_route', 'records': 2, 'shards': [routed_shard, unit_shard]}
+    assert ingested['index']['documents'] == 3
+    store = Store(config)
+    try:
+        manifests = {row['shard_id']: row for row in store.query('SELECT * FROM manifests')}
+        assert len(manifests) == 556
+        assert manifests[routed_shard]['expected_total'] is None
+        assert manifests[routed_shard]['coverage_status'] == 'partial'
+        assert manifests['CMFD/CLC/TN79/2015']['coverage_status'] == 'pending'
+        assert manifests[unit_shard]['coverage_status'] == 'partial'
+        unit_paper = store.query('SELECT unit_code,document FROM papers WHERE title=%s', (record(3)['title'],))[0]
+        assert unit_paper['unit_code'] is None and json.loads(unit_paper['document'])['unit_code'] == long_unit
+    finally:
+        store.close()
+    assert len(local_rows(config, 'manifests')) == 556
+    assert any(row['unit_code'] == long_unit for row in local_rows(config))
+    assert cli.main(['--config', 'private.json', 'ingest-export', str(source), '--no-index', '--no-export']) == 0
+    replay = json.loads(capsys.readouterr().out)
+    assert replay['skipped'] == 556 and replay['index'] is replay['export'] is None
+
 
 def test_missing_text_keeps_preview_state_and_keywords(config, tmp_path):
     pipeline.import_local(config, export_file(tmp_path, [record(abstract='字' * 1000 + '...', keywords=['电路'])]))
@@ -508,6 +660,11 @@ def test_empty_export_is_explicit_failure(config, tmp_path):
     path.write_text('RT Dissertation/Thesis\nYR 2026\n')
     with pytest.raises(ValueError, match='empty_export'):
         pipeline.import_local(config, path)
+    with pytest.raises(ValueError, match='empty_export'):
+        pipeline.ingest_export_local(config, path)
+    path.write_text('')
+    with pytest.raises(ValueError, match='empty_export'):
+        shards.route_export(config, path)
 
 
 def test_large_shard_alias_merge():

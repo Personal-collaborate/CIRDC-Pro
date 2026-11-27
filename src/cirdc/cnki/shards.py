@@ -11,10 +11,26 @@ from pathlib import Path
 
 from .importers import iter_records
 from .layout import metadata_root
-from .model import aliases, compatible_identity, encode, merge_document, normalize
+from .model import aliases, compatible_identity, encode, merge_document, normalize, split_list
 
 DB_CODES = ('CDFD', 'CMFD', 'CDMD', 'CJFD', 'CPFD')
 SCOPE_TYPES = ('CLC', 'UNIT', 'TOPIC', 'ADHOC')
+IC_CORE_CLC_SCOPES = {
+    'TN4': ('TN40', 'TN41', 'TN42', 'TN43', 'TN45', 'TN47', 'TN49'),
+    'TN3': ('TN30', 'TN31', 'TN32', 'TN36', 'TN37', 'TN38'),
+    'TN7': ('TN70', 'TN71', 'TN72', 'TN73', 'TN74', 'TN75', 'TN76', 'TN77', 'TN78', 'TN79'),
+}
+IC_CORE_SCOPES = IC_CORE_CLC_SCOPES['TN4'] + IC_CORE_CLC_SCOPES['TN3'] + IC_CORE_CLC_SCOPES['TN7']
+PRESETS = {
+    'ic-core': {'db_codes': ('CDFD', 'CMFD'), 'scope_type': 'CLC',
+                'scope_keys': IC_CORE_SCOPES, 'years': tuple(range(2015, 2027))},
+}
+_IC_CORE_PREFIXES = tuple(sorted(IC_CORE_SCOPES, key=len, reverse=True))
+PRECISE_BATCH_RE = re.compile(
+    r'^(?P<db>CDFD|CMFD|CDMD|CJFD|CPFD)_(?:(?P<stype>CLC|UNIT|TOPIC|ADHOC)_)?'
+    r'(?P<skey>[A-Za-z0-9._-]{1,64})_(?P<year>\d{4})_(?P<start>\d+)-(?P<end>\d+)'
+    r'_of_(?P<total>\d+)\.[A-Za-z0-9]+$', re.IGNORECASE,
+)
 
 
 def now():
@@ -116,14 +132,26 @@ def read(config, shard_id):
     return data
 
 
-def _registry(config, snapshot):
+def _load_catalog(config):
     path = safe_path(config, 'catalogInfo/shards.json')
     catalog = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {'schema_version': 1, 'shards': {}}
+    return path, catalog
+
+
+def _register(catalog, snapshot):
     shard = snapshot['shard']
-    catalog['shards'][shard['shard_id']] = {
-        **shard, 'path': relative_path(shard['shard_id']), **snapshot['coverage'],
-    }
-    atomic_json(path, catalog)
+    shard_id = shard['shard_id']
+    entry = {**shard, 'path': relative_path(shard_id), **snapshot['coverage']}
+    if catalog['shards'].get(shard_id) == entry:
+        return False
+    catalog['shards'][shard_id] = entry
+    return True
+
+
+def _registry(config, snapshot):
+    path, catalog = _load_catalog(config)
+    if _register(catalog, snapshot):
+        atomic_json(path, catalog)
 
 
 def write(config, snapshot):
@@ -152,6 +180,11 @@ def _ranges(intervals):
 def coverage(snapshot):
     cov = snapshot['coverage']
     total = cov['expected_total']
+    count = len(snapshot['records'])
+    if total is None:
+        cov.update(collected_unique=count, missing_item_ranges=[], missing_page_ranges=[],
+                   status='partial' if count else 'pending', updated_at=now())
+        return cov
     intervals = [batch['covered_item_range'] for batch in cov['batches'] if batch.get('covered_item_range')]
     missing = _missing(total, intervals)
     size = cov['page_size']
@@ -164,7 +197,6 @@ def coverage(snapshot):
             page_gaps[-1] = (page_gaps[-1][0], page)
         else:
             page_gaps.append((page, page))
-    count = len(snapshot['records'])
     cov.update(collected_unique=count, missing_item_ranges=_ranges(missing),
                missing_page_ranges=_ranges(page_gaps),
                status=('split' if total > 6000 else 'source_no_data' if total == 0 else
@@ -172,9 +204,10 @@ def coverage(snapshot):
     return cov
 
 
-def _plan(config, shard_id, expected_total, page_size=50, query_desc='', parent=None):
+def _plan(config, shard_id, expected_total=None, page_size=50, query_desc='', parent=None, *, write_catalog=True):
     shard = shard_key(shard_id)
-    if not isinstance(expected_total, int) or expected_total < 0 or not 1 <= page_size <= 50:
+    if ((expected_total is not None and (not isinstance(expected_total, int) or expected_total < 0)) or
+            not isinstance(page_size, int) or not 1 <= page_size <= 50):
         raise ValueError('invalid_shard_plan')
     path = safe_path(config, relative_path(shard_id))
     if path.exists():
@@ -182,13 +215,15 @@ def _plan(config, shard_id, expected_total, page_size=50, query_desc='', parent=
         cov = snapshot['coverage']
         if cov['page_size'] != page_size:
             raise ValueError('page_size_conflict')
-        if cov['expected_total'] != expected_total:
-            if cov['batches']:
+        if expected_total is not None and cov['expected_total'] != expected_total:
+            if cov['expected_total'] is not None and any(b.get('covered_item_range') for b in cov['batches']):
                 raise ValueError('expected_total_conflict')
             cov['expected_total'] = expected_total
+            coverage(snapshot)
     else:
         snapshot = {'schema_version': 1, 'shard': {**shard, 'query_desc': query_desc},
                     'coverage': {'expected_total': expected_total, 'page_size': page_size, 'batches': []}, 'records': []}
+        coverage(snapshot)
     if query_desc:
         snapshot['shard']['query_desc'] = query_desc
     if parent:
@@ -196,14 +231,43 @@ def _plan(config, shard_id, expected_total, page_size=50, query_desc='', parent=
         if read(config, parent)['coverage']['status'] != 'split':
             raise ValueError('parent_is_not_split')
         snapshot['shard']['parent_shard_id'] = parent
-    coverage(snapshot)
-    write(config, snapshot)
+    if write_catalog:
+        write(config, snapshot)
+    else:
+        atomic_json(path, snapshot)
     return snapshot
 
 
-def plan(config, shard_id, expected_total, **kwargs):
+def plan(config, shard_id, expected_total=None, **kwargs):
     with writer_lock(config):
         return _plan(config, shard_id, expected_total, **kwargs)
+
+
+def seed_preset(config, preset='ic-core', *, page_size=50):
+    if preset not in PRESETS:
+        raise ValueError('unknown_shard_preset')
+    if not isinstance(page_size, int) or not 1 <= page_size <= 50:
+        raise ValueError('invalid_shard_plan')
+    spec = PRESETS[preset]
+    scope_type = spec['scope_type']
+    shard_ids = [f'{db_code}/{scope_type}/{scope_key}/{year:04d}'
+                 for db_code in spec['db_codes'] for scope_key in spec['scope_keys'] for year in spec['years']]
+    with writer_lock(config):
+        path, catalog = _load_catalog(config)
+        existing = {shard_id for shard_id in shard_ids if safe_path(config, relative_path(shard_id)).exists()}
+        # Reject incompatible plans before publishing any new snapshots.
+        for shard_id in existing:
+            if read(config, shard_id)['coverage']['page_size'] != page_size:
+                raise ValueError('page_size_conflict')
+        status_counts = {}
+        for shard_id in shard_ids:
+            snapshot = _plan(config, shard_id, page_size=page_size, query_desc=f'preset:{preset}', write_catalog=False)
+            _register(catalog, snapshot)
+            state = snapshot['coverage']['status']
+            status_counts[state] = status_counts.get(state, 0) + 1
+        atomic_json(path, catalog)
+    return {'preset': preset, 'planned_total': len(shard_ids), 'created': len(shard_ids) - len(existing),
+            'existing': len(existing), 'status_counts': status_counts}
 
 
 class RecordMerger:
@@ -243,7 +307,8 @@ def merge_records(records, incoming):
 
 
 def stage_batch(config, source, shard_id, items, *, expected_total=None, fmt='auto',
-                allow_short_batch=False, short_reason=None):
+                allow_short_batch=False, short_reason=None, return_batch=False):
+    """Stage a numbered export, optionally returning its ledger entry with the snapshot."""
     if isinstance(items, str):
         if not re.fullmatch(r'\d+-\d+', items):
             raise ValueError('invalid_item_range')
@@ -264,26 +329,25 @@ def stage_batch(config, source, shard_id, items, *, expected_total=None, fmt='au
             snapshot = read(config, shard_id)
         cov = snapshot['coverage']
         total = cov['expected_total']
-        if expected_total is not None and expected_total != total:
+        if total is None:
+            if expected_total is None:
+                raise ValueError('expected_total_required')
+            if not isinstance(expected_total, int) or expected_total < 0:
+                raise ValueError('invalid_shard_plan')
+            cov['expected_total'] = total = expected_total
+        elif expected_total is not None and expected_total != total:
             raise ValueError('expected_total_conflict')
-        if cov['status'] == 'split':
+        if total > 6000:
             raise ValueError('shard_requires_split')
         if end > total:
             raise ValueError('item_range_exceeds_total')
         source = Path(source)
         payload = source.read_bytes()
         digest = hashlib.sha256(payload).hexdigest()
+        batch_id = hashlib.sha256(f'{shard_id}:{start}:{end}:{digest}'.encode()).hexdigest()
         shard = snapshot['shard']
-        suffix = source.suffix.lower()
-        if not re.fullmatch(r'\.[a-z0-9]{1,10}', suffix):
-            suffix = '.txt'
-        ref = (f'metadata/.evidence/batches/{shard["db_code"]}/'
-               f'{shard["scope_type"]}__{shard["scope_key"]}__{shard["year"]:04d}/'
-               f'{start:04d}-{end:04d}_{digest[:12]}{suffix}')
-        evidence = safe_path(config, ref)
-        if evidence.exists() and evidence.read_bytes() != payload:
-            raise ValueError('evidence_checksum_mismatch')
-        atomic_bytes(evidence, payload)
+        ref = _batch_ref(shard, f'{start:04d}-{end:04d}', digest, source)
+        evidence = _save_batch_evidence(config, ref, payload)
         parsed = list(iter_records(evidence, fmt, ref_prefix=ref))
         documents = []
         for raw, raw_ref, raw_hash, detected in parsed:
@@ -302,7 +366,6 @@ def stage_batch(config, source, shard_id, items, *, expected_total=None, fmt='au
         merger = RecordMerger(snapshot['records'])
         for doc in documents:
             merger.add(doc)
-        batch_id = hashlib.sha256(f'{shard_id}:{start}:{end}:{digest}'.encode()).hexdigest()
         batch = dict(batch_id=batch_id, item_range=[start, end],
                      covered_item_range=[start, start + count - 1],
                      page_range=[(start - 1) // cov['page_size'] + 1, math.ceil(end / cov['page_size'])],
@@ -310,19 +373,119 @@ def stage_batch(config, source, shard_id, items, *, expected_total=None, fmt='au
                      sha256=digest, ingested_at=now())
         if count < declared:
             batch['short_reason'] = short_reason or 'source_final_batch_short'
-        if not any(old['batch_id'] == batch_id for old in cov['batches']):
+        prior = next((old for old in cov['batches'] if old['batch_id'] == batch_id), None)
+        if prior is None:
             cov['batches'].append(batch)
         coverage(snapshot)
         write(config, snapshot)
-        return snapshot
+        return (snapshot, prior or batch) if return_batch else snapshot
+
+
+def _batch_ref(shard, prefix, digest, source):
+    suffix = source.suffix.lower()
+    if not re.fullmatch(r'\.[a-z0-9]{1,10}', suffix):
+        suffix = '.txt'
+    return (f'metadata/.evidence/batches/{shard["db_code"]}/'
+            f'{shard["scope_type"]}__{shard["scope_key"]}__{shard["year"]:04d}/'
+            f'{prefix}_{digest[:12]}{suffix}')
+
+
+def _save_batch_evidence(config, ref, payload):
+    evidence = safe_path(config, ref)
+    if evidence.exists() and evidence.read_bytes() != payload:
+        raise ValueError('evidence_checksum_mismatch')
+    atomic_bytes(evidence, payload)
+    return evidence
+
+
+def classify_record_shard(doc):
+    db_code = doc.get('db_code') or 'CDMD'
+    try:
+        year = int(doc.get('degree_year') or 0)
+    except (TypeError, ValueError, OverflowError):
+        year = 0
+    if not 1978 <= year <= 2100:
+        year = 0
+    codes = [code.upper() for code in split_list(doc.get('clc_codes'))]
+    for code in codes:
+        for key in _IC_CORE_PREFIXES:
+            if code.startswith(key):
+                return f'{db_code}/CLC/{key}/{year:04d}'
+    for code in codes:
+        match = re.match(r'^([A-Z]{1,3}\d{1,3})', code)
+        if match:
+            return f'{db_code}/CLC/{match[1]}/{year:04d}'
+    unit = str(doc.get('unit_code') or '')
+    if re.fullmatch(r'[A-Za-z0-9._-]{1,64}', unit) and unit not in ('.', '..'):
+        return f'{db_code}/UNIT/{unit.lower()}/{year:04d}'
+    return f'{db_code}/ADHOC/default/{year:04d}'
+
+
+def route_export(config, source, *, fmt='auto', allow_short_batch=False, short_reason=None):
+    source = Path(source)
+    match = PRECISE_BATCH_RE.match(source.name)
+    if match:
+        scope_type = (match['stype'] or 'CLC').upper()
+        scope_key = match['skey'].upper() if scope_type == 'CLC' else match['skey']
+        shard_id = f'{match["db"].upper()}/{scope_type}/{scope_key}/{match["year"]}'
+        snapshot, batch = stage_batch(config, source, shard_id, (int(match['start']), int(match['end'])),
+                                      expected_total=int(match['total']), fmt=fmt, return_batch=True,
+                                      allow_short_batch=allow_short_batch, short_reason=short_reason)
+        return {'mode': 'precise_batch', 'shards': [shard_id], 'records': batch['parsed_records'],
+                'coverage': snapshot['coverage']}
+
+    payload = source.read_bytes()
+    if not payload.strip():
+        raise ValueError('empty_export')
+    digest = hashlib.sha256(payload).hexdigest()
+    groups = {}
+    for raw, raw_ref, raw_hash, detected in iter_records(source, fmt, ref_prefix='source', payload=payload):
+        doc = normalize(raw, source=detected, raw_ref=raw_ref, raw_hash=raw_hash)['document']
+        groups.setdefault(classify_record_shard(doc), []).append(doc)
+    if not groups:
+        raise ValueError('empty_export')
+    with writer_lock(config):
+        for shard_id, docs in sorted(groups.items()):
+            shard = shard_key(shard_id)
+            path = safe_path(config, relative_path(shard_id))
+            adhoc = shard['scope_type'] == 'ADHOC'
+            if path.exists():
+                snapshot = read(config, shard_id)
+            else:
+                snapshot = {'schema_version': 1, 'shard': {**shard, 'query_desc': 'auto-routed export'},
+                            'coverage': {'expected_total': 0 if adhoc else None, 'page_size': 50, 'batches': []},
+                            'records': []}
+            cov = snapshot['coverage']
+            batch_id = hashlib.sha256(f'{shard_id}:auto:{digest}'.encode()).hexdigest()
+            prior = next((batch for batch in cov['batches'] if batch['batch_id'] == batch_id), None)
+            if prior:
+                _save_batch_evidence(config, prior['evidence_ref'], payload)
+                _registry(config, snapshot)
+                continue
+            ref = _batch_ref(shard, 'auto', digest, source)
+            _save_batch_evidence(config, ref, payload)
+            merger = RecordMerger(snapshot['records'])
+            for doc in docs:
+                doc['raw_ref'] = ref + '#' + doc['raw_ref'].split('#', 1)[1]
+                merger.add(doc)
+            batch = {'batch_id': batch_id, 'covered_item_range': None, 'format': docs[0]['metadata_source'],
+                     'parsed_records': len(docs), 'evidence_ref': ref, 'sha256': digest, 'ingested_at': now(),
+                     'routing_mode': 'auto_route'}
+            cov['batches'].append(batch)
+            if adhoc:
+                total = len(snapshot['records'])
+                cov['expected_total'] = total
+                batch['covered_item_range'] = [1, total]
+            coverage(snapshot)
+            write(config, snapshot)
+    return {'mode': 'auto_route', 'shards': sorted(groups), 'records': sum(map(len, groups.values()))}
 
 
 def status(config, shard_id=None):
     if shard_id:
         snapshot = read(config, shard_id)
         return {'shard': snapshot['shard'], 'coverage': snapshot['coverage']}
-    path = safe_path(config, 'catalogInfo/shards.json')
-    return json.loads(path.read_text(encoding='utf-8')) if path.exists() else {'schema_version': 1, 'shards': {}}
+    return _load_catalog(config)[1]
 
 
 def snapshots(config):

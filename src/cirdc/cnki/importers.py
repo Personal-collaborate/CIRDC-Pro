@@ -26,6 +26,7 @@ CSV_ALIASES = {
     'author': ('author', 'authors', '作者', '学位论文作者'),
     'advisors': ('advisors', 'advisor', '导师', '指导教师', '第一导师'),
     'institution': ('institution', 'school', 'university', '学位授予单位', '授予单位', '单位', '来源', '机构'),
+    'unit_code': ('unit_code', '单位代码'),
     'major': ('major', 'discipline', '专业', '学科专业', '学科'),
     'degree_year': ('degree_year', 'year', '年份', '学位年度', '年度', '出版年', '发表时间'),
     'clc_codes': ('clc_codes', 'clc', '分类号', '中图分类号'),
@@ -284,6 +285,8 @@ def parse_notefirst(text, ref_prefix):
 def parse_csv(text, ref_prefix):
     """Parse CSV/TSV dissertation tables with Chinese or English headers."""
     cleaned = text.lstrip('\ufeff')
+    if not cleaned.strip():
+        return
     delimiter = '\t' if '\t' in cleaned.splitlines()[0] and ',' not in cleaned.splitlines()[0] else ','
     reader = csv.DictReader(io.StringIO(cleaned), delimiter=delimiter)
     if not reader.fieldnames:
@@ -331,12 +334,12 @@ PARSERS = {
 }
 
 
-def iter_records(path, fmt='auto', *, ref_prefix=None):
+def iter_records(path, fmt='auto', *, ref_prefix=None, payload=None):
     """Read a CNKI export file and yield (raw_dict, raw_ref, raw_hash, detected_source)."""
     path = Path(path)
     if fmt not in SUPPORTED_FORMATS:
         raise ValueError(f'Unsupported CNKI import format: {fmt}')
-    raw_bytes = path.read_bytes()
+    raw_bytes = path.read_bytes() if payload is None else payload
     for encoding in ('utf-8-sig', 'gb18030'):
         try:
             text = raw_bytes.decode(encoding)
