@@ -132,6 +132,8 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
                     result = response({'error': 'read_only'}, 405)
                     result.headers['Allow'] = 'GET, HEAD'
                     return result
+            if interface == 'admin' and request.method == 'POST' and path == '/api/admin/cnki/inbox/upload':
+                policy = {**policy, 'body_limit': 16 * 1024 * 1024}
             if request.method in ('POST', 'PUT', 'PATCH', 'DELETE'):
                 origin = request.headers.get('origin')
                 expected = str(request.base_url).rstrip('/')
@@ -524,6 +526,8 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
                    Route('/api/admin/resources', resource_settings),
                    Route('/api/admin/resource-requests', resource_requests),
                    Route('/api/admin/resources/{identifier}', configure_resource, methods=['POST'])]
+        from .cnki_admin import routes as cnki_admin_routes
+        routes += cnki_admin_routes(accounts, response)
     if static.exists():
         routes.append(Mount('/assets', StaticFiles(directory=static / 'assets'), name='assets'))
     routes += [Route('/', shell), Route('/login', shell), Route('/papers/{number}', shell)]

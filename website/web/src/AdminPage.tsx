@@ -7,11 +7,12 @@ import {ResourceSettings} from './ResourceSettings';
 import MaintenanceStatus from './MaintenanceStatus';
 import {IndexStatus,OverviewCards} from './Overview';
 import type {Index} from './types';
+import CnkiAdminDesk from './CnkiAdminDesk';
 import './admin.css';
 
 export function Badge({state}:{state:string}){return <span className={'badge '+state}>{t(statusNames[state]||state)}</span>;}
-type Section='overview'|'jobs'|'index'|'resources'|'accounts'|'audit';
-const sections:[Section,string,IconName][]=[['overview','概览','database'],['jobs','更新作业','server'],['index','索引与预检','search'],['resources','资料与采集','file'],['accounts','账户','user'],['audit','审计记录','book']];
+type Section='overview'|'jobs'|'index'|'resources'|'cnki'|'accounts'|'audit';
+const sections:[Section,string,IconName][]=[['overview','概览','database'],['jobs','更新作业','server'],['index','索引与预检','search'],['resources','资料与采集','file'],['cnki','知网投递与分片','download'],['accounts','账户','user'],['audit','审计记录','book']];
 function sectionFromHash():Section{const value=location.hash.slice(1) as Section;return sections.some(([key])=>key===value)?value:'overview';}
 type Confirm={key:string;label:string;run:()=>Promise<void>};
 
@@ -96,6 +97,7 @@ export default function AdminPage({current}:{current?:string}){
    {section==='index'&&<><OverviewCards overview={index?.overview}/><div className="admin-grid admin-grid-index"><section className="admin-column"><IndexStatus index={index}/><section className="panel"><h2>{t('服务预检')}</h2><p className="muted">{t('检查数据库、目录与迁移状态。')}</p><button disabled={busy} onClick={()=>void operation('doctor')}>{t('执行预检')}</button>{diagnostics&&<pre>{JSON.stringify(diagnostics,null,2)}</pre>}</section></section>
     <section className="panel"><h2>{t('字段覆盖')}</h2>{!index?.overview?.field_states?.length?<p className="muted">{t('暂无字段统计。')}</p>:<div className="table-scroll"><table><thead><tr><th>{t('摘要')}</th><th>{t('关键词')}</th><th className="numeric">{t('论文数')}</th></tr></thead><tbody>{index.overview.field_states.map((s,i)=><tr key={i}><td><Badge state={s.abstract_state}/></td><td><Badge state={s.keywords_state}/></td><td className="numeric">{fmt(s.n)}</td></tr>)}</tbody></table></div>}<p className="hint">{t('采样时间：')}{time(index?.overview?.sampled_at)}</p></section></div></>}
    {section==='resources'&&<div className="admin-stack"><MaintenanceStatus api={api}/><ResourceSettings api={api}/></div>}
+   {section==='cnki'&&<CnkiAdminDesk/>}
    {section==='accounts'&&<div className="admin-grid"><aside className="admin-aside"><section className="panel"><h2>{t('新增读者 / 重置密码')}</h2><label>{t('用户名')}<input value={username} onChange={e=>setUsername(e.target.value)} autoComplete="off"/></label><label>{t('初始 / 重置密码')}<input value={newPassword} onChange={e=>setNewPassword(e.target.value)} type="password" minLength={8} autoComplete="new-password"/></label><p className="hint">{t('新建或重置后须在首次登录时改密。')}</p>
     <div className="actions"><button className="primary" disabled={!username||newPassword.length<8} onClick={()=>void userAction('create')}>{t('新增读者')}</button><ConfirmButton id={'reset:'+username} confirm={confirm} setConfirm={setConfirm} disabled={!username||newPassword.length<8} label={t('重置密码')} confirmLabel={t('确认重置 {name} 的密码',{name:username})} onConfirm={()=>userAction('reset')}/></div></section></aside>
     <section className="panel admin-column"><div className="section-heading"><h2>{t('网站账户')}</h2><input className="admin-filter" type="search" aria-label={t('按用户名筛选账户')} placeholder={t('筛选用户名')} value={filter} onChange={e=>setFilter(e.target.value)}/></div>

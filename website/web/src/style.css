@@ -1045,3 +1045,17 @@ details.raw{margin-top:0}
  .document-toc a{padding-top:10px;padding-bottom:10px}
 }
 html[lang="en"] .search-option-section{flex-wrap:wrap}
+
+/* CNKI Admin Desk */
+.cnki-dropzone{padding:18px;border:1px dashed var(--theme-border);border-radius:var(--radius);text-align:center}
+.cnki-dropzone.is-dragging{border-color:var(--theme-accent);background:var(--theme-selected)}
+.cnki-upload-list{display:grid;gap:12px;margin:16px 0 0;padding:0;list-style:none}
+.cnki-upload-list li{display:grid;gap:6px;padding-block:8px;border-top:1px solid var(--theme-border);overflow-wrap:anywhere}
+.cnki-progress-track{display:flex;align-items:center;gap:8px;color:var(--theme-muted);font-size:13px}
+.cnki-progress-bar{inline-size:min(100%,320px);accent-color:var(--theme-accent)}
+.cnki-filter-bar{display:flex;align-items:end;gap:12px;flex-wrap:wrap}
+.cnki-filter-bar>div{display:grid;gap:4px}
+.cnki-ledger-table{max-block-size:65vh;overflow:auto}
+.cnki-ledger-table thead{position:sticky;inset-block-start:0;z-index:1;background:var(--theme-surface)}
+.cnki-ledger-table tbody th{color:var(--theme-text);font-weight:500;white-space:nowrap}
+.cnki-job-done{background:var(--theme-success-bg)}
