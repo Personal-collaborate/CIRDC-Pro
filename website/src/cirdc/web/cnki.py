@@ -332,7 +332,8 @@ class Catalog:
         for key in ("advisors", "clc_codes", "keywords", "keywords_en", "enriched_sources"):
             item[key] = doc.get(key) or []
         resource = self.resources.summary(item)
-        item.update(has_document=resource["reading_ready"], has_fulltext=resource["state"] == "ready",
+        fulltext_ready = resource["state"] == "ready"
+        item.update(has_document=resource["reading_ready"], has_fulltext=fulltext_ready, fulltext_ready=fulltext_ready,
                     resources=resource, pdf_stage=resource["resources"]["pdf"]["state"])
         return item
 

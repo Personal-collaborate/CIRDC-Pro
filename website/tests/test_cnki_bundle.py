@@ -328,26 +328,49 @@ def test_direct_pdf_and_kdh_need_no_converter(tmp_path, kdh):
     original = pdf_bytes(toc=[[1, "Intro", 1]])
     source.write_bytes(kdh_bytes(original) if kdh else b"prefix" + original)
     result = converter.convert_file(source, destination)
-    assert result["page_count"] == 3 and destination.read_bytes().rstrip() == original.rstrip()
+    assert result["page_count"] == 3 and destination.read_bytes() == original
 
 
 @pytest.mark.parametrize("kdh", [False, True])
 def test_configured_converter_skips_inspect_for_direct_formats(tmp_path, monkeypatch, tool_config, kdh):
-    monkeypatch.setattr(converter, "_version", lambda *_a, **_kw: "0.8.1")
-
     def forbidden(*_args, **_kwargs):
-        pytest.fail("direct conversion must not call external inspect")
+        pytest.fail("direct conversion must not invoke caj2pdf")
 
-    monkeypatch.setattr(converter, "_external_inspect", forbidden)
+    monkeypatch.setattr(converter, "_run", forbidden)
+    toc = [[1, "Intro", 1]]
+    source, out = tmp_path / "source.bin", tmp_path / "converted.pdf"
+    original = pdf_bytes(1, toc=toc)
+    source.write_bytes(kdh_bytes(original) if kdh else original)
+    result = converter.convert_file(source, out, tool_config)
+    assert result["tool_probe"] is None and result["deshelled"] is False
+    assert inspector.inspect_file(source)["toc"] == [{"level": 1, "title": "Intro", "page": 1}]
+    assert out.read_bytes() == original
+
+
+@pytest.mark.parametrize("kdh", [False, True])
+def test_direct_conversion_removes_empty_password_encryption(tmp_path, monkeypatch, tool_config, kdh):
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("direct conversion must not invoke caj2pdf")
+
+    monkeypatch.setattr(converter, "_run", forbidden)
+    toc = [[1, "Intro", 1]]
     encrypted = tmp_path / "encrypted.pdf"
-    with fitz.open(stream=pdf_bytes(1), filetype="pdf") as document:
+    with fitz.open(stream=pdf_bytes(1, toc=toc, texts=["Preserve this text"]), filetype="pdf") as document:
         document.save(encrypted, encryption=fitz.PDF_ENCRYPT_AES_128, owner_pw="owner", user_pw="")
+    with fitz.open(encrypted) as document:
+        assert not document.needs_pass
+        assert document.xref_get_key(-1, "Encrypt")[0] != "null"
     source = tmp_path / "source.bin"
     original = encrypted.read_bytes()
     source.write_bytes(kdh_bytes(original) if kdh else original)
     out = tmp_path / "converted.pdf"
     result = converter.convert_file(source, out, tool_config)
-    assert result["tool_probe"] is None and out.read_bytes().rstrip() == original.rstrip()
+    assert result["tool_probe"] is None and result["deshelled"] is True
+    with fitz.open(out) as document:
+        assert document.is_encrypted is False
+        assert document.xref_get_key(-1, "Encrypt")[0] == "null"
+        assert document.get_toc() == toc
+        assert document[0].get_text().strip() == "Preserve this text"
 
 
 def test_caj_stub_sanitization_preserves_header_offsets_and_newlines():

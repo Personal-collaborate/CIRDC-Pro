@@ -163,6 +163,8 @@ def _sanitize_caj_aborted_objects(data: bytes) -> bytes:
 
 def convert_file(source, destination, config=None, *, probe=None):
     """Copy/decrypt or convert, validate both probes, then replace one output."""
+    import pymupdf as fitz
+
     config = config or ConverterConfig()
     deadline = time.monotonic() + TIMEOUT
     destination = Path(destination)
@@ -179,19 +181,19 @@ def convert_file(source, destination, config=None, *, probe=None):
             raise ConversionError(probe["state"])
         output = cwd / "paper.part.pdf"
         tool_report = None
-        if config.caj2pdf_bin:
+        magic_format = probe["format"]
+        skip_external_inspect = magic_format in {"PDF", "KDH"}
+        version = "python-direct-v1"
+        if config.caj2pdf_bin and not skip_external_inspect:
             version = _version(config, cwd, deadline=deadline)
-            if probe["format"] not in {"PDF", "KDH"}:
-                if probe["format"] == "CAJ":
-                    staged.write_bytes(_sanitize_caj_aborted_objects(staged.read_bytes()))
-                tool_report = _external_inspect(config, staged, probe, cwd, deadline=deadline)
-        else:
-            version = "python-direct-v1"
-        if probe["format"] == "PDF":
+            if magic_format == "CAJ":
+                staged.write_bytes(_sanitize_caj_aborted_objects(staged.read_bytes()))
+            tool_report = _external_inspect(config, staged, probe, cwd, deadline=deadline)
+        if magic_format == "PDF":
             with staged.open("rb") as src, output.open("wb") as dst:
                 src.seek(probe["header_offset"])
                 shutil.copyfileobj(src, dst)
-        elif probe["format"] == "KDH":
+        elif magic_format == "KDH":
             output.write_bytes(decrypt_kdh(staged.read_bytes()))
         else:
             if tool_report is None:
@@ -199,27 +201,28 @@ def convert_file(source, destination, config=None, *, probe=None):
             # v0.8.1 conversion uses INPUT directly, without a 'convert' verb.
             _run(config, [staged, "--no-bundled-fonts", "-o", output], cwd, deadline=deadline)
         result = validate_pdf(output, probe.get("page_count"))
-        if probe["toc"]:
-            import pymupdf as fitz
-            with fitz.open(output) as pdf:
-                wanted = [[v["level"], v["title"], v["page"]] for v in probe["toc"]]
-                if any(v[2] > pdf.page_count for v in wanted):
-                    raise ConversionError("toc_page_out_of_bounds")
-                if pdf.get_toc() != wanted:
-                    pdf.set_toc(wanted)
-                    bookmarked = cwd / "bookmarked.part.pdf"
-                    pdf.save(bookmarked)
-                else:
-                    bookmarked = output
-            if bookmarked != output:
-                os.replace(bookmarked, output)
+        bookmarked = cwd / "bookmarked.part.pdf"
+        with fitz.open(output) as pdf:
+            wanted = [[v["level"], v["title"], v["page"]] for v in probe["toc"]]
+            if any(v[2] > pdf.page_count for v in wanted):
+                raise ConversionError("toc_page_out_of_bounds")
+            toc_changed = bool(wanted and pdf.get_toc() != wanted)
+            # MuPDF can open with the empty user password during fitz.open().
+            has_encryption = pdf.is_encrypted or pdf.xref_get_key(-1, "Encrypt")[0] != "null"
+            needs_deshell = has_encryption and not pdf.needs_pass
+            if toc_changed:
+                pdf.set_toc(wanted)
+            if toc_changed or needs_deshell:
+                pdf.save(bookmarked, encryption=fitz.PDF_ENCRYPT_NONE)
+        if toc_changed or needs_deshell:
+            os.replace(bookmarked, output)
             result = validate_pdf(output, probe.get("page_count"))
         with output.open("rb") as stream:
             os.fsync(stream.fileno())
         if time.monotonic() > deadline:
             raise ConversionError("caj2pdf_timeout")
         os.replace(output, destination)
-    return dict(result, converter_version=version, tool_probe=tool_report)
+    return dict(result, converter_version=version, tool_probe=tool_report, deshelled=needs_deshell)
 
 
 def doctor(config=None):
