@@ -13,6 +13,8 @@ import requests
 from .converter import file_sha256
 
 MAX_RESULT_BYTES = 512 * 1024**2
+HEADINGS = {"doc_title", "paragraph_title", "title", "heading"}
+PAGE_FURNITURE = {"header", "footer", "page_number", "page_header", "page_footer"}
 
 
 class MinerUError(RuntimeError):
@@ -171,19 +173,29 @@ def read_output(directory):
             for block in page["blocks"]:
                 block = dict(block, page_idx=page["page_idx"])
                 kind = block.get("type")
+                if kind in PAGE_FURNITURE:
+                    continue
                 content = block.get("content", "")
-                if kind in {"text", "title", "paragraph", "heading"} and isinstance(content, str):
+                if kind in HEADINGS | {"text", "paragraph"} and isinstance(content, str):
                     block["text"] = content
                 elif kind in {"image", "table", "chart"}:
+                    block["img_path"] = block.get("img_path") or block.get("image_source")
                     if isinstance(content, dict):
                         block["img_path"] = block.get("img_path") or content.get("image_path") or content.get("img_path")
                         block["table_body"] = block.get("table_body") or content.get("html")
                     elif kind == "table" and isinstance(content, str):
                         block["table_body"] = content
+                    if not block.get("image_caption") and block.get("captions"):
+                        captions = [v.get("content") if isinstance(v, dict) else v for v in block["captions"]]
+                        block["image_caption"] = [v for v in captions if isinstance(v, str) and v.strip()]
                 elif kind in {"equation", "interline_equation"} and isinstance(content, str):
                     block["text"] = content
-                if kind in {"title", "heading"}:
-                    block["text_level"] = block.get("level", 1)
+                if kind in HEADINGS:
+                    block["text_level"] = max(1, min(6, int(block.get("level") or 1)))
+                bbox = block.get("bbox")
+                if ("bbox_space" not in block and isinstance(bbox, list) and len(bbox) == 4
+                        and all(isinstance(v, (int, float)) and v <= 1.05 for v in bbox)):
+                    block["bbox_space"] = "normalized_1"
                 blocks.append(block)
         return blocks, path.parent, {"format": "structured_content", "sha256": file_sha256(path)}
     markdown = [p for p in paths if p.suffix.lower() == ".md"]

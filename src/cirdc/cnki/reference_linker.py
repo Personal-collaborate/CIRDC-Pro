@@ -4,6 +4,7 @@ import re
 import sqlite3
 import unicodedata
 from contextlib import ExitStack
+from itertools import product
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -11,6 +12,8 @@ from .model import clean_text, normalize_doi
 
 ARXIV = r'(?:\d{4}\.\d{4,5}|[a-z][a-z.-]+/\d{7})(?:v[1-9]\d*)?'
 DOI = re.compile(r'10\.\d{4,9}/[^\s<>"，。；]+', re.IGNORECASE)
+FTS_STOPWORDS = set('the and for with from into onto upon over under between through during before after above below about against among'.split())
+FTS_LIMIT = 64
 
 
 def normalized_title(value):
@@ -22,15 +25,33 @@ def first_surname(value):
         value = value[0] if value else ''
     if isinstance(value, dict):
         value = value.get('name') or value.get('preferredName') or value.get('family') or ''
-    text = clean_text(value).split(';')[0].split('；')[0].strip()
+    text = re.split(r';|；|\band\b', clean_text(value), maxsplit=1, flags=re.IGNORECASE)[0].strip()
+    text = re.sub(r'(?:\bet\s+al\.?|等)[,，\s]*$', '', text, flags=re.IGNORECASE).strip()
     if re.match(r'^[\u4e00-\u9fff]', text):
         return text[:2] if text[:2] in ('欧阳', '司马', '上官', '诸葛', '夏侯', '皇甫', '尉迟', '公孙', '慕容', '司徒') else text[:1]
-    if ',' in text:
-        text = text.split(',')[0]
-    words = text.split()
+    text = re.split(r'[,，]', text, maxsplit=1)[0].strip()
+    words = [word for word in text.split() if word.lower().rstrip('.') not in ('et', 'al')]
     if words:
-        text = words[0] if len(words[-1].strip('.')) == 1 else words[-1]
+        last = words[-1]
+        initials = (re.fullmatch(r'[A-Za-z](?:[.-]{1,2}[A-Za-z])*\.?', last)
+                    or len(last) == 1 or (len(last) <= 2 and last.isupper()))
+        text = words[0] if initials else last
     return ''.join(ch for ch in unicodedata.normalize('NFKD', text).casefold() if ch.isalpha())
+
+
+def _title_query(title):
+    tokens = dict.fromkeys(re.findall(r'[^\W_]{2,}', unicodedata.normalize('NFKC', title).lower()))
+    tokens = sorted((t for t in tokens if t not in FTS_STOPWORDS), key=len, reverse=True)[:5]
+    return 'title : (' + ' AND '.join('"' + token + '"' for token in tokens) + ')' if tokens else None
+
+
+def _doi_case_ranges(doi):
+    # Bound the mixed-case check to prefixes that a binary index can seek.
+    # For short suffixes the bounds reduce to a finite set of exact spellings.
+    letters = list(re.finditer(r'[a-zA-Z]', doi))
+    prefix = doi[:letters[5].start()] if len(letters) > 5 else doi
+    parts = [(ch.lower(), ch.upper()) if re.fullmatch(r'[a-zA-Z]', ch) else (ch,) for ch in prefix]
+    return prefix == doi, [''.join(chars) for chars in product(*parts)]
 
 
 def _doi(value):
@@ -179,11 +200,58 @@ class ReferenceLinker:
         projection = ','.join(value + ' AS ' + key for key, value in expr.items())
         sql = f'SELECT DISTINCT d.{identifier} AS target_id,' + projection + ' FROM ' + base
         condition = 'd.deleted=0' if 'deleted' in columns else '1=1'
-        return dict(db=db, sql=sql, condition=condition, expr=expr)
+        fts_name = 'metadata' if kind == 'arxiv' else 'search'
+        fts = db.execute('SELECT sql FROM sqlite_master WHERE type=\'table\' AND name=?', (fts_name,)).fetchone()
+        fts_table = fts_name if fts and re.search(r'\bUSING\s+fts5\s*\(', fts[0], re.IGNORECASE) else None
+        doi_indexed = expr['doi'] == 'd.doi' and any(
+            first['name'] == 'doi' and first['coll'] == 'BINARY'
+            for entry in db.execute(f'PRAGMA index_list({table})') if not entry['partial']
+            for first in db.execute('SELECT name,coll FROM pragma_index_xinfo(?) WHERE seqno=0', (entry['name'],))
+        )
+        return dict(db=db, sql=sql, condition=condition, expr=expr, fts_table=fts_table, doi_indexed=doi_indexed)
 
     @staticmethod
     def _rows(source, where, params):
         return source['db'].execute(source['sql'] + ' WHERE ' + source['condition'] + ' AND ' + where, params).fetchall()
+
+    def _doi_rows(self, source, doi):
+        expr = source['expr']['doi']
+        if expr == 'NULL':
+            return []
+        if not source['doi_indexed']:
+            return self._rows(source, 'lower(' + expr + ')=?', (doi,))
+        canonical = (doi.lower(), doi.upper())
+        rows = self._rows(source, f'({expr}=? OR {expr}=?)', canonical)
+        if len(rows) > 1:
+            return rows
+        exact, variants = _doi_case_ranges(doi)
+        if exact:
+            variants = [value for value in variants if value not in canonical]
+            if variants:
+                placeholders = ','.join('?' for _ in variants)
+                rows += self._rows(source, f'{expr} IN ({placeholders})', variants)
+            return rows
+        ranges = ' OR '.join(f'({expr}>=? AND {expr}<?)' for _ in variants)
+        # The exclusive upper bound includes this prefix and every suffix.
+        bounds = [value for prefix in variants for value in (prefix, prefix[:-1] + chr(ord(prefix[-1]) + 1))]
+        return rows + self._rows(source, f'({ranges}) AND lower({expr})=? AND {expr} NOT IN (?,?)',
+                                 (*bounds, doi, *canonical))
+
+    def _title_rows(self, source, title, year):
+        where = 'cnki_norm_title(' + source['expr']['title'] + ')=? AND ' + source['expr']['year'] + ' BETWEEN ? AND ?'
+        params = (normalized_title(title), year - 1, year + 1)
+        table = source['fts_table']
+        if not table:
+            return self._rows(source, where, params), False
+        query = _title_query(title)
+        if not query:
+            return [], False
+        ids = [row[0] for row in source['db'].execute(
+            f'SELECT rowid FROM {table} WHERE {table} MATCH ? LIMIT {FTS_LIMIT}', (query,))]
+        if not ids:
+            return [], False
+        where += ' AND d.id IN (' + ','.join('?' for _ in ids) + ')'
+        return self._rows(source, where, (*params, *ids)), len(ids) == FTS_LIMIT
 
     def link(self, item):
         doi = item.get('doi')
@@ -192,7 +260,7 @@ class ReferenceLinker:
                 if kind not in self.sources:
                     continue
                 source = self.sources[kind]
-                rows = self._rows(source, 'lower(' + source['expr']['doi'] + ')=?', (doi,))
+                rows = self._doi_rows(source, doi)
                 if len(rows) == 1:
                     return {**item, **_target(kind, rows[0]['target_id'], 'doi')}
                 if len(rows) > 1:
@@ -225,8 +293,9 @@ class ReferenceLinker:
         if (han >= 10 or latin >= 24) and item.get('year') and surname:
             matches = []
             for kind, source in self.sources.items():
-                where = 'cnki_norm_title(' + source['expr']['title'] + ')=? AND ' + source['expr']['year'] + ' BETWEEN ? AND ?'
-                rows = self._rows(source, where, (normalized_title(title), item['year'] - 1, item['year'] + 1))
+                rows, saturated = self._title_rows(source, title, item['year'])
+                if saturated:
+                    return self._scholar(item, 'unmatched')
                 for row in rows:
                     authors = row['authors']
                     if isinstance(authors, str) and authors.startswith('['):

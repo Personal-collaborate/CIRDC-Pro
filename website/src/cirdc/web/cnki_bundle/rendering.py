@@ -4,6 +4,7 @@ from __future__ import annotations
 import html
 import math
 import re
+import unicodedata
 from difflib import SequenceMatcher
 from pathlib import Path
 
@@ -50,7 +51,18 @@ def sanitize_table(value):
 
 
 def _normal_title(value):
-    return re.sub(r"[\W_]+", "", value).casefold()
+    value = re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", value)).casefold()
+    chapter = re.match(r"^第([一二三四五六七八九十〇零两0-9]+)章", value)
+    if not chapter:
+        return value
+    number = chapter[1].replace("两", "二").replace("零", "〇")
+    digits = "〇一二三四五六七八九"
+    if "十" in number:
+        tens, units = number.split("十", 1)
+        number = str(10 * (digits.find(tens) if tens else 1) + (digits.find(units) if units else 0))
+    else:
+        number = number.translate(str.maketrans(digits, "0123456789"))
+    return number + value[chapter.end():]
 
 
 def fuse_toc(root, native_toc):
@@ -67,14 +79,14 @@ def fuse_toc(root, native_toc):
             if node in used:
                 continue
             node_page = int(node.get("data-page")) if node.get("data-page") else None
-            if node_page is not None and abs(node_page - page) > 1:
+            if node_page is not None and abs(node_page - page) > 2:
                 continue
             score = SequenceMatcher(None, _normal_title(title), _normal_title(node.text_content())).ratio()
             if score >= (0.6 if node_page is not None else 0.95):
-                choices.append((score, node))
-        choices.sort(key=lambda v: v[0], reverse=True)
-        if choices and (len(choices) == 1 or choices[0][0] > choices[1][0]):
-            node = choices[0][1]
+                choices.append((score, -abs(node_page - page) if node_page is not None else -3, node))
+        choices.sort(key=lambda v: v[:2], reverse=True)
+        if choices and (len(choices) == 1 or choices[0][:2] > choices[1][:2]):
+            node = choices[0][2]
             used.add(node)
             node.set("id", anchor)
             node.tag = "h" + str(min(level, 6))
@@ -162,10 +174,16 @@ def render_blocks(blocks, pdf_path, input_root, assets_dir, native_toc=(), *, as
                         raise MinerUError("invalid_asset_bbox")
                     page = pdf[page_idx]
                     x0, y0, x1, y1 = bbox
-                    if block.get("bbox_space", "normalized_1000") == "normalized_1000":
+                    space = block.get("bbox_space", "normalized_1000")
+                    if space == "normalized_1":
+                        if not 0 <= x0 < x1 <= 1.05 or not 0 <= y0 < y1 <= 1.05:
+                            raise MinerUError("asset_bbox_out_of_bounds")
+                        x0, x1 = x0 * page.rect.width, min(x1, 1) * page.rect.width
+                        y0, y1 = y0 * page.rect.height, min(y1, 1) * page.rect.height
+                    elif space == "normalized_1000":
                         x0, x1 = x0 * page.rect.width / 1000, x1 * page.rect.width / 1000
                         y0, y1 = y0 * page.rect.height / 1000, y1 * page.rect.height / 1000
-                    elif block["bbox_space"] != "pdf_points":
+                    elif space != "pdf_points":
                         raise MinerUError("unknown_bbox_space")
                     if not 0 <= x0 < x1 <= page.rect.width or not 0 <= y0 < y1 <= page.rect.height:
                         raise MinerUError("asset_bbox_out_of_bounds")
