@@ -11,6 +11,7 @@ import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 from test_cnki_reader import cnki_catalog as cnki_catalog  # noqa: PLC0414 - pytest fixture re-export
+from test_cnki_reader import native_rows
 from test_cnki_resources_web import _rehash
 from test_cnki_resources_web import reading as reading  # noqa: PLC0414 - pytest fixture re-export
 from test_web_fulltext import body_site as body_site  # noqa: PLC0414 - pytest fixture re-export
@@ -189,3 +190,15 @@ def test_real_mixed_unified_body_http(library, body_site, tmp_path, monkeypatch)
         assert [(p["source"], p["rrf_rank"]) for p in both["items"]] == [("cnki", 1), ("ieee", 1), ("cnki", 2)]
         assert mixed(terms="exact")["sources"]["ieee"]["total"] == 0
         assert [p.read_bytes() for p in paths] == before
+
+
+def test_body_native_filters_and_metric_sort(library):
+    catalog, *_ = library
+    native_rows(catalog)
+    ft.sync(catalog.config)
+    def search(**options):
+        return catalog.search("带隙基准", field="body", **options)
+    assert [row["paper_id"] for row in search(sort="downloads")["items"]] == ["2", "1"]
+    assert [row["paper_id"] for row in search(sort="cited")["items"]] == ["1", "2"]
+    result = search(sort="downloads", cnki_flag="highly_cited,excellent", fund_filter="nsfc", special_topic="射频")
+    assert result["total"] == 1 and result["items"][0]["paper_id"] == "1"

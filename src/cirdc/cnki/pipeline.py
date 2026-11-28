@@ -16,7 +16,7 @@ def _collect_files(target):
     if path.is_file():
         return [path]
     if path.is_dir():
-        allowed = {'.txt', '.enw', '.xml', '.ris', '.csv', '.tsv', '.jsonl', '.ndjson'}
+        allowed = {'.txt', '.enw', '.xml', '.ris', '.csv', '.tsv', '.xls', '.xlsx', '.jsonl', '.ndjson'}
         files = sorted(p for p in path.rglob('*') if p.is_file() and p.suffix.lower() in allowed)
         if files:
             return files
@@ -38,7 +38,7 @@ def _archive(config, target, fmt):
             payload = source.read_bytes()
             digest = hashlib.sha256(payload).hexdigest()
             suffix = source.suffix.lower()
-            if suffix not in ('.txt', '.enw', '.xml', '.ris', '.csv', '.tsv', '.jsonl', '.ndjson'):
+            if suffix not in ('.txt', '.enw', '.xml', '.ris', '.csv', '.tsv', '.xls', '.xlsx', '.jsonl', '.ndjson'):
                 suffix = '.txt'
             groups = {}
             for raw, raw_ref, raw_hash, detected in iter_records(source, fmt):
@@ -249,7 +249,10 @@ def import_mysql(store, target, fmt='auto', *, reindex=True, publish_jsonl=True)
 ENRICH_FIELDS = {'title', 'title_en', 'author', 'advisors', 'institution', 'major', 'degree',
                  'degree_year', 'issue_code', 'clc_codes', 'keywords', 'keywords_en',
                  'abstract', 'abstract_en', 'abstract_state', 'kns_filename', 'doi', 'db_code',
-                 'cnki_url', 'fund', 'pages', 'language', 'enriched_sources'}
+                 'cnki_url', 'fund', 'funds', 'fund_level', 'pages', 'language', 'enriched_sources',
+                 'quote_count', 'download_count', 'pcsi', 'native_flags', 'album', 'special_topic',
+                 'sub_topic', 'degree_type', 'advisor_ranks', 'publish_date', 'defense_date',
+                 'page_count', 'file_size_kb', 'issn_or_cn', 'source_database', 'source_database_label'}
 PATCH_FIELDS = ENRICH_FIELDS | {'references', 'reference_metadata'}
 PATCH_KEYS = PATCH_FIELDS | {'paper_id', 'cnki_id', 'fields', 'source'}
 

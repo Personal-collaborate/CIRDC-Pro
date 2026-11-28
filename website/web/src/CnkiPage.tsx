@@ -1,5 +1,7 @@
 import {lazy,Suspense,useCallback,useEffect,useMemo,useRef,useState} from 'react';
 import {api} from './api';
+import CnkiNativeBadges from './CnkiNativeBadges';
+import CnkiMetadataTable from './CnkiMetadataTable';
 import {cnkiCitationRecord,cnkiAdvisorHref,cnkiDocumentResponse,type CnkiThesis} from './cnkiCitations';
 import {t,useLanguage} from './i18n';
 import ScientificTitle from './ScientificTitle';
@@ -26,16 +28,11 @@ const CitationDialog=lazy(()=>import('./CitationDialog'));
 
 type DetailThesis=CnkiThesis&{
  title_en?:string|null;
- clc_codes?:string[];
  keywords?:string[];
  keywords_en?:string[];
  abstract?:string;
  abstract_en?:string|null;
- fund?:string|null;
- pages?:string|null;
- db_code?:string;
  filename?:string|null;
- source_database?:string;
  metadata_source?:string;
  resources?:{resources?:{pdf?:{state:string};document?:{state:string}}};
 };
@@ -53,10 +50,6 @@ function safeCnkiHref(url?:string|null){
 
 export default function CnkiPage(){
  return <CnkiDetail/>;
-}
-
-function advisorsFor(paper:DetailThesis|null){
- return (paper?.advisors||[]).filter(Boolean).map((name,index)=><span key={name}>{index>0?'、':''}<a href={cnkiAdvisorHref(paper?.institution||'',name)}>{name}</a></span>);
 }
 
 type CitingPaper={source:'cnki'|'ieee';target_url:string;title:string;author?:string;authors?:string|string[];
@@ -237,10 +230,10 @@ function CnkiDetail(){
  },[paper]);
 
  const base='/api/cnki/papers/'+paperId;
- const advisorLinks=advisorsFor(paper);
  const informationId='cnki-information-'+paperId;
  const externalHref=safeCnkiHref(paper?.cnki_url);
  const advisors=(paper?.advisors||[]).filter(Boolean);
+ const advisorLinks=new Map(advisors.map(name=>[name,<a href={cnkiAdvisorHref(paper?.institution||'',name)}>{name}</a>]));
  const keywords=[...(paper?.keywords||[]),...(paper?.keywords_en||[])].filter((v,i,a)=>v&&a.indexOf(v)===i);
 
  return <><main id="main" className="workspace detail-page cnki-page" data-copy-scope style={{'--reader-page-width':layout.pageWidth+'px','--reader-toc-width':layout.tocWidth+'px','--reader-font-scale':layout.fontScale/100,'--publication-column-width':(layout.infoOpen?layout.infoWidth:44)+'px'} as React.CSSProperties}>
@@ -262,8 +255,9 @@ function CnkiDetail(){
     {paper.title_en&&<p className="cnki-title-en">{paper.title_en}</p>}
     <p className="authors cnki-detail-authors" data-copy-content="authors">
      {paper.author||t('未知作者')}
-     {advisors.length>0&&<span className="muted"> · {t('导师')}：{advisorLinks}</span>}
+     {advisors.length>0&&<span className="muted"> · {t('导师')}：{advisors.map((name,index)=><span key={name}>{index>0?'、':''}{advisorLinks.get(name)}</span>)}</span>}
     </p>
+    <CnkiNativeBadges paper={paper} variant="detail"/>
     <div className="detail-record-toolbar"><div className="detail-record-actions">
      <button type="button" className="detail-citation-trigger" aria-label={t('获取引用格式：')+paper.title} onClick={()=>setCitationOpen(true)}><Icon name="quote"/>{t('引用')}</button>
      <FavoriteButton target={{source:'cnki',paperId:String(paper.paper_id)}} title={paper.title} detail/>
@@ -302,21 +296,7 @@ function CnkiDetail(){
        <h2>{t('学位信息')}</h2>
        <button type="button" className="publication-sidebar-toggle" aria-label={t('收起学位信息')} aria-expanded={true} aria-controls={informationId} onClick={()=>update({infoOpen:false})}><Icon name="right"/></button>
       </div>
-      <dl>
-       {[
-        [t('知网编号'),paper.cnki_id],
-        [t('学位级别'),degreeLabel(paper.degree)],
-        [t('学位授予单位'),paper.institution],
-        [t('导师'),advisorLinks],
-        [t('学科专业'),paper.major],
-        [t('授予年份'),paper.degree_year?String(paper.degree_year):''],
-        [t('中图分类号'),(paper.clc_codes||[]).join('; ')],
-        ['DOI',paper.doi],
-        [t('基金资助'),paper.fund],
-        [t('页数'),paper.pages],
-        [t('来源库'),paper.db_code||paper.source_database],
-       ].map(([label,value])=><div className="bibliographic-row" key={label as string}><dt>{label}</dt><dd>{value||'—'}</dd></div>)}
-      </dl>
+      <CnkiMetadataTable paper={paper} advisorLinks={advisorLinks} degreeLabel={degreeLabel(paper.degree)}/>
      </div>
     </aside>
    </div>

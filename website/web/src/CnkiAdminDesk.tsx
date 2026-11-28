@@ -7,7 +7,7 @@ import {t} from './i18n';
 const base = '/api/admin/cnki';
 const chunkSize = 8 * 1024 * 1024;
 const extensions = {
- exports: ['.xml', '.txt', '.jsonl', '.csv'],
+ exports: ['.xml', '.txt', '.jsonl', '.csv', '.xls', '.xlsx'],
  files: ['.caj', '.nh', '.kdh', '.pdf'],
 };
 const accept = [...extensions.exports, ...extensions.files].join(',');
@@ -466,6 +466,7 @@ export default function CnkiAdminDesk() {
       if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragging(false);
      }} onDrop={drop}>
      <p className="muted">{t('将题录文件或全文文件拖到这里。每个文件最多 512 MiB。')}</p>
+     <p className="muted">{t('推荐使用知网「自定义导出 → 全选字段 (.xls/.xlsx/.csv/.txt)」或 NoteFirst (.xml)，可自动入库被引、下载、基金、优秀标识与专题全属性。')}</p>
      <button type="button" className="primary" onClick={() => picker.current?.click()}>
       <Icon name="file"/>{t('选择文件')}
      </button>

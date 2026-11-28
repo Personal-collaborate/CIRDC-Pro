@@ -5,6 +5,19 @@ import re
 from urllib.parse import parse_qs, urlsplit
 
 from . import NORMALIZER_VERSION
+from .native_attrs import (
+    FUND_LEVELS,
+    METRIC_FIELDS,
+    build_advisor_ranks,
+    extract_native_flags,
+    normalize_date,
+    parse_file_size_kb,
+    parse_float_metric,
+    parse_funds,
+    parse_int_metric,
+    parse_pages_and_count,
+    source_database_label_for,
+)
 from .quality import classify_abstract_state
 
 CNKI_HOSTS = {
@@ -220,14 +233,21 @@ def normalize(raw, *, source, raw_ref, raw_hash, trust_abstract_state=False):
         doi_suffix = filename.lower()
     unit_match = re.search(r'd\.cnki\.([a-z0-9]+)\.(\d{4})\.([a-z0-9]+)$', doi or doi_suffix or '', re.I)
     unit_code = unit_match.group(1).lower() if unit_match else None
-    degree = normalize_degree(raw.get('degree'), raw.get('db_code') or url_db_code or '')
-    db_code = normalize_db_code(raw.get('db_code') or url_db_code or '', degree=degree)
+    raw_degree = clean_text(raw.get('degree'))
+    degree_type = clean_text(raw.get('degree_type')) or None
+    if not degree_type and raw_degree.lower() not in DEGREE_MAP and normalize_degree(raw_degree) != 'unknown':
+        degree_type = raw_degree
+    explicit_id = clean_text(raw.get('cnki_id') or raw.get('id'))
+    id_code = explicit_id.partition(':')[0] if CNKI_ID_RE.fullmatch(explicit_id) else None
+    raw_code = raw.get('db_code') or url_db_code or id_code or ''
+    source_db = clean_text(raw.get('source_database')) or 'CNKI'
+    degree = normalize_degree(raw_degree or degree_type, raw_code or source_db)
+    db_code = normalize_db_code(raw_code, degree=degree)
     if db_code == 'CDMD' and degree in ('doctoral', 'master'):
         db_code = 'CDFD' if degree == 'doctoral' else 'CMFD'
     if degree == 'unknown' and db_code in ('CDFD', 'CMFD'):
         degree = normalize_degree(db_code)
 
-    explicit_id = clean_text(raw.get('cnki_id') or raw.get('id'))
     if explicit_id and CNKI_ID_RE.fullmatch(explicit_id):
         prefix, _, rest = explicit_id.partition(':')
         cnki_id = prefix.upper() + ':' + rest
@@ -254,6 +274,11 @@ def normalize(raw, *, source, raw_ref, raw_hash, trust_abstract_state=False):
     abstract_state = classify_abstract_state(abstract)
     if abstract and raw.get('abstract_state') == 'complete' and (trust_abstract_state or source in ('enrich', 'fulltext_extract', 'detail')):
         abstract_state = 'complete'
+    fund, funds, fund_level = parse_funds(raw.get('fund'), raw.get('funds'))
+    pages, page_count = parse_pages_and_count(raw.get('pages'), raw.get('page_count'))
+    file_size = raw.get('file_size_kb')
+    if file_size is None or file_size == '':
+        file_size = raw.get('file_size')
     document = {
         'cnki_id': cnki_id,
         'db_code': db_code,
@@ -280,10 +305,27 @@ def normalize(raw, *, source, raw_ref, raw_hash, trust_abstract_state=False):
         'abstract_en': abstract_en,
         'doi': doi,
         'cnki_url': safe_url,
-        'fund': clean_text(raw.get('fund')) or None,
-        'pages': clean_text(raw.get('pages')) or None,
+        'quote_count': parse_int_metric(raw.get('quote_count')),
+        'download_count': parse_int_metric(raw.get('download_count')),
+        'pcsi': parse_float_metric(raw.get('pcsi')),
+        'native_flags': extract_native_flags(raw),
+        'fund': fund,
+        'funds': funds,
+        'fund_level': fund_level,
+        'album': clean_text(raw.get('album')) or None,
+        'special_topic': clean_text(raw.get('special_topic')) or None,
+        'sub_topic': clean_text(raw.get('sub_topic')) or None,
+        'degree_type': degree_type,
+        'advisor_ranks': build_advisor_ranks(advisors, raw.get('advisor_ranks')),
+        'publish_date': normalize_date(raw.get('publish_date')),
+        'defense_date': normalize_date(raw.get('defense_date')),
+        'pages': pages,
+        'page_count': page_count,
+        'file_size_kb': parse_file_size_kb(file_size),
+        'issn_or_cn': clean_text(raw.get('issn_or_cn')) or None,
+        'source_database_label': source_database_label_for(db_code, source_db, degree),
         'language': clean_text(raw.get('language')) or ('zh' if re.search(r'[\u4e00-\u9fff]', title) else 'en'),
-        'source_database': clean_text(raw.get('source_database')) or 'CNKI',
+        'source_database': source_db,
         'metadata_source': source,
         'enriched_sources': split_list(raw.get('enriched_sources')),
         'raw_ref': raw_ref,
@@ -358,7 +400,35 @@ def merge_document(old, incoming):
             classify_abstract_state(doc.get('abstract_en')) != 'complete'):
         doc['abstract_en'] = previous['abstract_en']
     doc['keywords_state'] = 'complete' if doc.get('keywords') or doc.get('keywords_en') else 'pending'
+    _merge_native(doc, previous, incoming['document'])
     return doc
+
+
+def _merge_native(doc, previous, incoming):
+    for key in METRIC_FIELDS:
+        parse = parse_float_metric if key == 'pcsi' else parse_int_metric
+        numbers = (parse(previous.get(key)), parse(incoming.get(key)))
+        doc[key] = max((number for number in numbers if number is not None), default=None)
+    doc['native_flags'] = extract_native_flags({
+        'native_flags': extract_native_flags(previous) + extract_native_flags(incoming),
+    })
+    raw_funds = [item.get('fund') for item in (previous, incoming) if item.get('fund')]
+    raw_funds = list(dict.fromkeys(raw_funds))
+    combined = raw_funds[0] if len(raw_funds) == 1 else '; '.join(dict.fromkeys(
+        part.strip() for value in raw_funds for part in re.split(r'[;；\n]+', value) if part.strip()))
+    fund, funds, level = parse_funds(combined, doc.get('funds'))
+    doc.update(fund=fund, funds=funds, fund_level=max(
+        (value for value in (level, previous.get('fund_level'), incoming.get('fund_level')) if value in FUND_LEVELS),
+        key=FUND_LEVELS.index, default=None))
+    doc['source_database_label'] = source_database_label_for(doc.get('db_code'), doc.get('source_database'), doc.get('degree'))
+    advisors = split_list(doc.get('advisors'))
+    for source in (incoming, previous):
+        ranks = source.get('advisor_ranks')
+        if ranks and build_advisor_ranks(advisors, ranks) is ranks:
+            doc['advisor_ranks'] = ranks
+            break
+    else:
+        doc['advisor_ranks'] = build_advisor_ranks(advisors)
 
 
 def aliases(doc):

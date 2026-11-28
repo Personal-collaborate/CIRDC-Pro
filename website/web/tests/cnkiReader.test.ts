@@ -71,3 +71,11 @@ test('parsed citation markers preserve explicit orders and keyboard access witho
  restoreExplicitReferenceCitations(container as unknown as HTMLElement,'paper-references-1',order=>'参考文献 '+order);
  assert.equal(anchor.attrs.get('aria-label'),'参考文献 301');assert.equal(span.dataset.citationOrder,'7');
 });
+
+test('CNKI filters serialize native indicator, fund and topic selections',()=>{
+ const params=cnkiSearchParameters({...filters,sort:'downloads',cnki_flag:'excellent,hot',fund_filter:'nsfc',special_topic:'射频'});
+ assert.equal(params.get('sort'),'downloads');
+ assert.equal(params.get('cnki_flag'),'excellent,hot');
+ assert.equal(params.get('fund_filter'),'nsfc');
+ assert.equal(params.get('special_topic'),'射频');
+});

@@ -376,3 +376,12 @@ def test_retry_after_unjournaled_write_truncates_to_confirmed_size(admin, config
     result = post_chunk(admin, data=b'def', index=1, total=2)
     assert result.status_code == 201
     assert (inbox / 'exports' / 'batch.xml').read_bytes() == b'abcdef'
+
+
+@pytest.mark.parametrize('suffix', ['xls', 'xlsx'])
+def test_excel_exports_are_accepted_into_the_exports_lane(admin, configured, suffix):
+    inbox, *_ = configured
+    filename = 'batch.' + suffix
+    response = post_chunk(admin, filename, data=b'workbook')
+    assert response.status_code == 201
+    assert (inbox / 'exports' / filename).read_bytes() == b'workbook'

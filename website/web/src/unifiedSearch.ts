@@ -5,16 +5,16 @@ export function configuredSources():Source[]{return typeof document!=='undefined
 /** Every key of the home page query. IEEE and arXiv filters stay in state while their source is unchecked. */
 export type UnifiedFilters=SearchOptions&{sources:string;limit:string;year_from:string;year_to:string;
  venue_tags:string;kind:string;venue:string;abstract_state:string;keywords_state:string;author_source:string;author_id:string;author_unidentified:string;
- category:string;degree:string;institution:string;advisor:string;major:string;clc:string;has_fulltext:string};
+ category:string;degree:string;institution:string;advisor:string;major:string;clc:string;has_fulltext:string;cnki_flag:string;fund_filter:string;special_topic:string};
 const common=['sources','q','field','sort','view','k','terms','limit','year_from','year_to'] as const;
 export const ieeeKeys=['venue_tags','kind','venue','abstract_state','keywords_state','author_source','author_id','author_unidentified'] as const;
 export const arxivKeys=['category'] as const;
-export const cnkiKeys=['degree','institution','advisor','major','clc','has_fulltext'] as const;
+export const cnkiKeys=['degree','institution','advisor','major','clc','has_fulltext','cnki_flag','fund_filter','special_topic'] as const;
 export const fieldSources:Record<string,Source[]>={all:allSources,title:allSources,authors:allSources,abstract:allSources,keywords:['ieee','cnki'],body:['ieee','cnki'],categories:['arxiv'],advisor:['cnki'],institution:['cnki'],major:['cnki'],clc:['cnki']};
 const fieldOrder=['all','title','authors','keywords','abstract','body','categories','advisor','institution','major','clc'];
 
 export function blankFilters(limit:string,available:Source[]=configuredSources()):UnifiedFilters{
- return {sources:available.join(','),q:'',field:'all',sort:'',view:'',k:'',terms:'',limit,year_from:'',year_to:'',venue_tags:'',kind:'',venue:'',abstract_state:'',keywords_state:'',author_source:'',author_id:'',author_unidentified:'',category:'',degree:'',institution:'',advisor:'',major:'',clc:'',has_fulltext:''};
+ return {sources:available.join(','),q:'',field:'all',sort:'',view:'',k:'',terms:'',limit,year_from:'',year_to:'',venue_tags:'',kind:'',venue:'',abstract_state:'',keywords_state:'',author_source:'',author_id:'',author_unidentified:'',category:'',degree:'',institution:'',advisor:'',major:'',clc:'',has_fulltext:'',cnki_flag:'',fund_filter:'',special_topic:''};
 }
 /** Checked sources in a stable order; an empty or unknown value means both. */
 export function selectedSources(value:string):Source[]{
@@ -47,6 +47,7 @@ export function filtersFromSearch(search:string,limit:string,available:Source[]=
  if(!params.has('sources')&&allSources.includes(params.get('source') as Source))f.sources=params.get('source')!;
  f.sources=(selectedSources(f.sources).filter(source=>available.includes(source)).join(',')||available.join(','));
  if(!fieldsFor(selectedSources(f.sources)).includes(f.field))f.field='all';
+ if(f.sources!=='cnki'&&(f.sort==='cited'||f.sort==='downloads'))f.sort='';
  return f;
 }
 /** Only conditions of checked sources appear in the URL and the request. */

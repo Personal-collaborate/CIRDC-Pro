@@ -4,7 +4,8 @@ import {useAccount} from './account';
 import React,{useCallback,useEffect,useId,useMemo,useRef,useState} from 'react';
 import ArxivPage from './ArxivPage';
 import CnkiPage from './CnkiPage';
-import CnkiFilters from './CnkiFilters';
+import CnkiFilters,{cnkiFlagLabels,cnkiFundFilterLabels} from './CnkiFilters';
+import CnkiNativeBadges from './CnkiNativeBadges';
 import {cnkiCitationRecord,cnkiAdvisorHref,type CnkiThesis} from './cnkiCitations';
 import {t,useLanguage,localizedText,contentTypeLabel} from './i18n';
 import {api} from './api';
@@ -200,7 +201,12 @@ function UnifiedSearchPage(){
   const stored=key==='sort'&&value===effectiveSort({q:filters.q,sort:''})?'':value;
   if(filters[key]===stored)return;applySearch({...filters,[key]:stored});
  }
- function changeSources(value:string){const next={...filters,sources:value};if(!fieldsFor(selectedSources(value)).includes(next.field))next.field='all';applySearch(next);}
+ function changeSources(value:string){
+  const next={...filters,sources:value};
+  if(!fieldsFor(selectedSources(value)).includes(next.field))next.field='all';
+  if(value!=='cnki'&&(next.sort==='cited'||next.sort==='downloads'))next.sort='';
+  applySearch(next);
+ }
  function update(k:keyof UnifiedFilters,v:string){setFilters(f=>({...f,[k]:v}));if(k==='year_from'||k==='year_to')setError('');}
  // A removed control would drop keyboard focus to the page; continue from the results instead.
  function keepFocus(){requestAnimationFrame(()=>{if(!document.activeElement||document.activeElement===document.body)resultsTitle.current?.focus({preventScroll:true});});}
@@ -245,7 +251,15 @@ function UnifiedSearchPage(){
  const appliedIeee=sources.includes('ieee'),appliedArxiv=sources.includes('arxiv'),appliedBoth=sources.length>1;
  const families=appliedIeee?orderVenueFamilies(selectedVenueFamilies(applied.venue_tags)):[];
  const kindLabel=(kind:string)=>kind==='Journals'?t('期刊'):kind==='Conferences'?t('会议'):kind;
- const cnkiLabels:Record<string,string>={degree:t('学位级别'),institution:t('学位授予单位'),advisor:t('导师'),major:t('学科专业'),clc:t('中图分类号'),has_fulltext:t('全文可用')};
+ const cnkiLabels:Record<string,string>={degree:t('学位级别'),institution:t('学位授予单位'),advisor:t('导师'),major:t('学科专业'),clc:t('中图分类号'),has_fulltext:t('全文可用'),cnki_flag:t('重要标识'),fund_filter:t('基金资助'),special_topic:t('专题栏目')};
+ const flags:Record<string,string>=cnkiFlagLabels(),funds:Record<string,string>=cnkiFundFilterLabels();
+ function cnkiChipLabel(key:typeof cnkiKeys[number]){
+  const value=applied[key], label=cnkiLabels[key];
+  if(key==='has_fulltext')return label;
+  if(key==='degree')return label+'：'+(value==='doctoral'?t('博士'):t('硕士'));
+  if(key==='cnki_flag')return label+'：'+value.split(',').map(flag=>flags[flag.trim()]||flag).join(' · ');
+  return label+'：'+(key==='fund_filter'?funds[value]||value:value);
+ }
  const chips:{key:string;label:string;source?:Source;remove:Partial<UnifiedFilters>}[]=[
   ...(applied.year_from||applied.year_to?[{key:'years',label:applied.year_from&&applied.year_to?applied.year_from+'–'+applied.year_to:applied.year_from?t('{year} 年起',{year:applied.year_from}):t('至 {year} 年',{year:applied.year_to}),remove:{year_from:'',year_to:''}}]:[]),
   ...(appliedIeee?[
@@ -255,7 +269,7 @@ function UnifiedSearchPage(){
    ...(applied.keywords_state?[{key:'keywords',label:t('关键词：')+t(contentStateNames[applied.keywords_state]||applied.keywords_state),source:'ieee' as const,remove:{keywords_state:''}}]:[]),
    ...families.map(f=>({key:'family-'+f.key,label:f.label,source:'ieee' as const,remove:{venue_tags:venueFamilies.filter(x=>x.key!==f.key&&families.some(s=>s.key===x.key)).map(x=>x.key).join(',')}})),
   ]:[]),
-  ...(sources.includes('cnki')?cnkiKeys.filter(key=>applied[key]).map(key=>({key:'cnki:'+key,label:cnkiLabels[key]+(key==='has_fulltext'?'':'：'+(key==='degree'?t(applied[key]==='doctoral'?'博士':'硕士'):applied[key])),source:'cnki' as const,remove:{[key]:''}})):[]),
+  ...(sources.includes('cnki')?cnkiKeys.filter(key=>applied[key]).map(key=>({key:'cnki:'+key,label:cnkiChipLabel(key),source:'cnki' as const,remove:{[key]:''}})):[]),
   ...(appliedArxiv?selectedArxivCategories(applied.category).map(code=>({key:'category:'+code,label:arxivCategoryLabel(code),source:'arxiv' as const,remove:{category:toggleArxivCategory(applied.category,code)}})):[]),
  ];
  const activeCount=chips.length,topView=applied.view==='top';
@@ -275,7 +289,7 @@ function UnifiedSearchPage(){
  const linkParams=new URLSearchParams(activeEntries(applied));
  return <><main id="main" className="workspace reader-workspace" data-copy-scope>
   <div className="reader-hero"><div className="reader-hero-title"><h1 className="search-page-title" ref={browseTop} tabIndex={-1}>{title}</h1></div><OverviewCards overview={index?.overview} compact arxiv={arxivIndexed??null} cnki={cnkiOverview}/></div>
-  <PaperSearchControls chronologicalLabel={chronological} defaultSort={effectiveSort({q:filters.q,sort:''})} value={{...filters,sort:effectiveSort(filters)}} fields={fields} busy={busy} invalid={invalidYearRange(filters)} placeholder={placeholder} scope={<SourcePicker value={filters.sources} disabled={busy&&!rows.length} onChange={changeSources}/>} onQuery={q=>update('q',q)} onOption={updateSearchOption} onSubmit={submit}/>
+  <PaperSearchControls sorts={draftSources.length===1&&cnki?['relevance','year','cited','downloads']:undefined} chronologicalLabel={chronological} defaultSort={effectiveSort({q:filters.q,sort:''})} value={{...filters,sort:effectiveSort(filters)}} fields={fields} busy={busy} invalid={invalidYearRange(filters)} placeholder={placeholder} scope={<SourcePicker value={filters.sources} disabled={busy&&!rows.length} onChange={changeSources}/>} onQuery={q=>update('q',q)} onOption={updateSearchOption} onSubmit={submit}/>
 
   <div className="reader-layout">
    <aside className="reader-sidebar" aria-label={t('筛选')}>
@@ -338,6 +352,7 @@ function UnifiedSearchPage(){
        {p.title_en&&<p className="cnki-title-en">{p.title_en}</p>}
        <p className="authors">{p.author||t('未知作者')}{(p.advisors||[]).map(name=><span key={name}> · {t('导师')}：<a href={cnkiAdvisorHref(p.institution||'',name)}>{name}</a></span>)}</p>
        <div className="paper-source"><SourceBadge source="cnki"/><span className="cnki-degree-badge">{t(p.degree==='doctoral'?'博士':p.degree==='master'?'硕士':'学位论文')}</span><span className="paper-year">{p.year||'—'}</span><p className="publication">{[p.institution,p.major].filter(Boolean).join(' · ')}</p></div>
+       <CnkiNativeBadges paper={p} onTopicClick={topic=>applySearch({...filters,sources:'cnki',special_topic:topic})}/>
        {applied.field==='body'&&p.passages?.length?<PassageHits key={applied.q+'|'+applied.terms} paper={p} query={applied.q} terms={applied.terms} remember={remember}/>:<AbstractPreview number={p.paper_id} preview={p.abstract||''} fetcher={async()=>({paper:{record:{abstract:p.abstract}}})}/>}
        <div className="paper-meta"><button type="button" className="citation-trigger" aria-label={t('获取引用格式：')+p.title} onClick={()=>setCitationKeys([row.number])}><Icon name="quote"/>{t('引用')}</button><FavoriteButton target={favoriteTarget(row)} title={p.title}/>
         {(p.has_document||p.resources?.reading_ready||p.has_fulltext)&&<a className="button resource-shortcut" href={'/cnki/papers/'+p.paper_id+'#reader'} onClick={remember}><Icon name="file"/>{t('阅读全文')}</a>}

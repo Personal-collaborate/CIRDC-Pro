@@ -33,6 +33,45 @@ SEGMENT = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+|[A-Za-z0-9]+(?
 QUOTED = re.compile(r'"([^"]+)"|“([^”]+)”|「([^」]+)」')
 SEARCH_FIELDS = ("all", "title", "author", "advisor", "institution", "major", "keywords", "abstract", "clc", "body")
 
+METRIC_SORTS = {"cited": "quote_count", "downloads": "download_count"}
+NATIVE_FLAGS = {
+    "excellent": ("is_excellent", "excellent_thesis"),
+    "highly_cited": ("is_highly_cited", "highly_cited"),
+    "hot": ("is_hot", "hot_paper"),
+    "online_first": ("is_online_first", "online_first"),
+}
+FUND_FILTERS = ("any", "national", "nsfc", "provincial")
+
+
+def _index_columns(read):
+    return {row["name"] for row in read("PRAGMA table_info(documents)")}
+
+
+def _native_column(columns, name):
+    return f"d.{name}" if name in columns else f"json_extract(d.document,'$.{name}')"
+
+
+def _flag_expression(columns, key):
+    column, flag = NATIVE_FLAGS[key]
+    if column in columns:
+        return f"d.{column}=1"
+    return (f"EXISTS (SELECT 1 FROM json_each(d.document,'$.native_flags') WHERE value='{flag}')"
+            f" OR json_extract(d.document,'$.{column}')=1")
+
+
+def _fund_expression(columns, key):
+    level = _native_column(columns, "fund_level")
+    fund = "lower(COALESCE(json_extract(d.document,'$.fund'),''))"
+    if key == "any":
+        return ("d.has_fund=1" if "has_fund" in columns else
+                f"{fund}<>'' OR json_array_length(d.document,'$.funds')>0 OR COALESCE({level},'')<>''")
+    if key == "nsfc":
+        return f"instr({fund},'国家自然科学基金')>0 OR instr({fund},'nsfc')>0"
+    if key in ("national", "provincial"):
+        return f"{level}='{key}'"
+    return f"instr({fund},lower(?))>0"
+
+
 CONCEPTS = [
     {"id": "adc", "label": "ADC / 模数转换器", "forms": ["ADC", "模数转换器", "模拟数字转换器", "analog-to-digital converter"]},
     {"id": "sar-adc", "label": "SAR ADC / 逐次逼近型模数转换器", "forms": ["SAR ADC", "逐次逼近型模数转换器", "逐次逼近模数转换器", "逐次逼近ADC", "逐次逼近型ADC"]},
@@ -334,6 +373,8 @@ class Catalog:
         item = {k: doc.get(k) for k in (
             "cnki_id", "title_en", "degree_year", "abstract_en", "doi", "cnki_url", "fund", "pages",
             "metadata_source", "unit_code", "issue_code", "kns_filename",
+            "quote_count", "download_count", "pcsi", "fund_level", "album", "special_topic", "sub_topic",
+            "degree_type", "publish_date", "defense_date", "page_count", "file_size_kb", "issn_or_cn",
         )}
         item.update(paper_id=str(row_id), db_code=doc.get("db_code") or doc["cnki_id"].partition(":")[0],
                     filename=doc.get("kns_filename") or doc.get("filename"), degree=doc.get("degree") or "unknown",
@@ -342,8 +383,18 @@ class Catalog:
                     abstract_state=doc.get("abstract_state") or "pending")
         for key in ("title", "author", "institution", "major", "abstract"):
             item[key] = doc.get(key) or ""
-        for key in ("advisors", "clc_codes", "keywords", "keywords_en", "enriched_sources"):
+        for key in ("advisors", "clc_codes", "keywords", "keywords_en", "enriched_sources", "native_flags", "funds"):
             item[key] = doc.get(key) or []
+        item["advisor_ranks"] = doc.get("advisor_ranks") or [
+            {"name": name, "role": "primary" if i == 0 else "co_advisor"}
+            for i, name in enumerate(_split_list(item["advisors"]))
+        ]
+        label = "中国学位论文全文数据库"
+        if item["db_code"] == "CDFD" or item["degree"] == "doctoral":
+            label = "中国博士学位论文全文数据库"
+        elif item["db_code"] == "CMFD" or item["degree"] == "master":
+            label = "中国优秀硕士学位论文全文数据库"
+        item["source_database_label"] = doc.get("source_database_label") or label
         resource = self.resources.summary(item)
         fulltext_ready = resource["state"] == "ready"
         item.update(has_document=resource["reading_ready"], has_fulltext=fulltext_ready, fulltext_ready=fulltext_ready,
@@ -381,14 +432,31 @@ class Catalog:
     def overview(self):
         ready = self.resources.ready_ids()
         with self.index_reader() as query:
+            columns = _index_columns(query)
+            unit = _native_column(columns, "unit_code")
+            db_code = _native_column(columns, "db_code")
+            if "db_code" not in columns:
+                db_code = f"COALESCE({db_code},substr(d.cnki_id,1,4))"
+            flags = {key: _flag_expression(columns, key) for key in NATIVE_FLAGS}
+            flags["cmfd_total"] = f"{db_code}='CMFD'"
+            funds = {key: _fund_expression(columns, key) for key in FUND_FILTERS}
+            counts_by_filter = [
+                f'COUNT(CASE WHEN {expr} THEN 1 END) AS "{prefix}_{key}"'
+                for prefix, filters in (("flag", flags), ("fund", funds)) for key, expr in filters.items()
+            ]
             counts = query("SELECT COUNT(*) AS total,SUM(CASE WHEN degree='doctoral' THEN 1 ELSE 0 END) AS doctoral,"
                            "SUM(CASE WHEN degree='master' THEN 1 ELSE 0 END) AS master,"
-                           "MIN(degree_year) AS min_year,MAX(degree_year) AS max_year FROM documents WHERE deleted=0")[0]
-            institutions = query("SELECT institution AS name,unit_code,COUNT(*) AS count FROM documents "
+                           "MIN(degree_year) AS min_year,MAX(degree_year) AS max_year," +
+                           ",".join(counts_by_filter) + " FROM documents d WHERE deleted=0")[0]
+            institutions = query(f"SELECT institution AS name,{unit} AS unit_code,COUNT(*) AS count FROM documents d "
                                  "WHERE deleted=0 AND institution IS NOT NULL AND institution<>'' "
-                                 "GROUP BY institution,unit_code ORDER BY count DESC,institution,unit_code LIMIT 30")
+                                 f"GROUP BY institution,{unit} ORDER BY count DESC,institution,unit_code LIMIT 30")
             majors = query("SELECT major AS name,COUNT(*) AS count FROM documents WHERE deleted=0 "
                            "AND major IS NOT NULL AND major<>'' GROUP BY major ORDER BY count DESC,major LIMIT 30")
+            topic = _native_column(columns, "special_topic")
+            topics = query(f"SELECT {topic} AS name,COUNT(*) AS count FROM documents d "
+                           f"WHERE deleted=0 AND trim(COALESCE({topic},''))<>'' "
+                           f"GROUP BY {topic} ORDER BY count DESC,name LIMIT 30")
             fulltext = query("SELECT COUNT(*) AS n FROM documents WHERE deleted=0 AND cnki_id IN (" +
                              ",".join("?" for _ in ready) + ")", ready)[0]["n"] if ready else 0
         total_papers = int(counts["total"] or 0)
@@ -398,7 +466,9 @@ class Catalog:
                 "fulltext_ready": fulltext_count, "fulltext_ready_total": fulltext_count,
                 "year_range": {"min": counts["min_year"] or 1999,
                                "max": counts["max_year"] or datetime.now(timezone.utc).year},
-                "institutions": institutions, "majors": majors}
+                "institutions": institutions, "majors": majors,
+                "flag_counts": {key: counts[f"flag_{key}"] for key in flags},
+                "fund_counts": {key: counts[f"fund_{key}"] for key in funds}, "special_topics": topics}
 
     def advisors(self, *, institution="", q="", degree="", limit=30):
         if len(institution) > 120 or len(q) > 120 or degree not in ("", "master", "doctoral") or not 1 <= limit <= 100:
@@ -507,7 +577,8 @@ class Catalog:
         return {"paper_id": target_id, "scope": "in_library", "total": len(citing) + len(ieee),
                 "cnki_citing": list(citing.values()), "ieee_citing": ieee}
 
-    def _search_filters(self, degree, institution, major, clc, advisor, low, high, has_fulltext):
+    def _search_filters(self, columns, *, degree, institution, major, clc, advisor, low, high, has_fulltext,
+                        cnki_flag, fund_filter, special_topic):
         where, values = ["d.deleted=0"], []
         if degree:
             where.append("d.degree=?")
@@ -530,6 +601,17 @@ class Catalog:
             expr = "d.cnki_id IN (" + ",".join("?" for _ in ready) + ")" if ready else "1=0"
             where.append("NOT (" + expr + ")" if has_fulltext == "0" else expr)
             values.extend(ready)
+        if cnki_flag:
+            where.append("(" + " OR ".join(_flag_expression(columns, key) for key in cnki_flag) + ")")
+        if fund_filter:
+            where.append("(" + _fund_expression(columns, fund_filter) + ")")
+            if fund_filter not in FUND_FILTERS:
+                values.append(fund_filter)
+        if special_topic:
+            topic_fields = " || ' ' || ".join(
+                f"COALESCE({_native_column(columns, name)},'')" for name in ("special_topic", "sub_topic", "album"))
+            where.append(f"instr(lower({topic_fields}),lower(?))>0")
+            values.append(special_topic)
         return where, values
 
     def passages(self, paper_id, *, q="", terms="expand", offset=0, limit=50):
@@ -542,11 +624,18 @@ class Catalog:
         return paper_passages(self.config, int(paper_id), q=q, terms=terms or "expand", offset=offset, limit=limit)
 
     def search(self, query, limit=20, cursor=None, *, field="all", sort="relevance", view="", k="20", terms="expand",
-               degree="", institution="", major="", clc="", year_from="", year_to="", totals="", advisor="", has_fulltext=""):
-        if (not 1 <= limit <= 100 or field not in SEARCH_FIELDS or sort not in ("relevance", "year") or
+               degree="", institution="", major="", clc="", year_from="", year_to="", totals="", advisor="", has_fulltext="",
+               cnki_flag="", fund_filter="", special_topic=""):
+        if (not 1 <= limit <= 100 or field not in SEARCH_FIELDS or sort not in ("relevance", "year", *METRIC_SORTS) or
                 view not in ("", "top") or terms not in ("", "expand", "exact") or degree not in ("", "doctoral", "master") or
                 totals not in ("", "only", "defer") or has_fulltext not in ("", "0", "1")):
             raise ValueError("invalid_search_options")
+        flag_keys = tuple(token.strip() for token in cnki_flag.split(",")) if cnki_flag else ()
+        if len(flag_keys) > len(NATIVE_FLAGS) or any(key not in NATIVE_FLAGS for key in flag_keys):
+            raise ValueError("invalid_cnki_flag")
+        if max(len(fund_filter), len(special_topic)) > 80:
+            raise ValueError("invalid_native_filter")
+        fund_filter, special_topic = fund_filter.strip(), special_topic.strip()
         max_query_len = 600 if field == "body" else 200
         if (len(query) > max_query_len or max(len(institution), len(major), len(advisor)) > 120 or len(clc) > 32 or
                 clc and not re.fullmatch(r"[A-Za-z0-9.+/-]+", clc)):
@@ -560,7 +649,7 @@ class Catalog:
         if view == "top":
             limit, sort = top, "relevance"
         signature = hashlib.sha256(json.dumps([query, field, sort, view, top, terms, degree, institution, major, clc,
-                                               low, high, advisor, has_fulltext]).encode()).hexdigest()
+                                               low, high, advisor, has_fulltext, cnki_flag, fund_filter, special_topic]).encode()).hexdigest()
         offset = 0
         if cursor:
             try:
@@ -571,11 +660,15 @@ class Catalog:
             except (ValueError, KeyError, TypeError):
                 raise ValueError("invalid_cursor") from None
         term_mode = "exact" if terms == "exact" else "expand"
+        filters = {
+            "degree": degree, "institution": institution, "major": major, "clc": clc, "advisor": advisor,
+            "low": low, "high": high, "has_fulltext": has_fulltext, "cnki_flag": flag_keys,
+            "fund_filter": fund_filter, "special_topic": special_topic,
+        }
         if field == "body":
             from .cnki_fulltext import search_body
             return search_body(self, query, limit=limit, offset=offset, signature=signature, sort=sort, view=view,
-                               top=top, terms=term_mode, degree=degree, institution=institution, major=major,
-                               clc=clc, low=low, high=high, totals=totals, advisor=advisor, has_fulltext=has_fulltext)
+                               top=top, terms=term_mode, totals=totals, **filters)
         exact_id = exact_filename = None
         if field == "all" and query.strip():
             try:
@@ -585,27 +678,31 @@ class Catalog:
         groups = _parse_query(query, terms=term_mode) if query.strip() and not (exact_id or exact_filename) else []
         if query.strip() and not (exact_id or exact_filename) and not groups:
             raise ValueError("invalid_query")
-        where, values = self._search_filters(degree, institution, major, clc, advisor, low, high, has_fulltext)
         from_sql = "documents d"
         match_expr = _fts_expression(groups, field=None if field == "all" else field) if groups else ""
-        if match_expr:
-            from_sql = "metadata_fts f JOIN documents d ON d.id=f.rowid"
-            where.append("metadata_fts MATCH ?")
-            values.append(match_expr)
-        if exact_id or exact_filename:
-            key = exact_id or exact_filename
-            where.append("(d.cnki_id=? OR lower(d.filename)=? OR d.id IN (SELECT paper_id FROM paper_aliases WHERE alias_value=? OR alias_value=?))")
-            values.extend((key, key.lower(), key, key.lower()))
-        clause = " WHERE " + " AND ".join(where)
         explanation = {"terms": term_mode, "groups": _describe(groups)}
         if exact_id or exact_filename:
             explanation["number"] = exact_id or exact_filename
         with self.index_reader() as read:
+            columns = _index_columns(read)
+            where, values = self._search_filters(columns, **filters)
+            if match_expr:
+                from_sql = "metadata_fts f JOIN documents d ON d.id=f.rowid"
+                where.append("metadata_fts MATCH ?")
+                values.append(match_expr)
+            if key := exact_id or exact_filename:
+                where.append("(d.cnki_id=? OR lower(d.filename)=? OR d.id IN "
+                             "(SELECT paper_id FROM paper_aliases WHERE alias_value=? OR alias_value=?))")
+                values.extend((key, key.lower(), key, key.lower()))
+            clause = " WHERE " + " AND ".join(where)
             total = read("SELECT COUNT(*) AS n FROM " + from_sql + clause, values)[0]["n"] if totals != "defer" else None
             rows = []
             if totals != "only":
                 ordering = "COALESCE(d.degree_year,0) DESC,d.id DESC"
-                if match_expr and sort == "relevance":
+                if sort in METRIC_SORTS:
+                    metric = _native_column(columns, METRIC_SORTS[sort])
+                    ordering = f"({metric} IS NULL) ASC,COALESCE({metric},0) DESC," + ordering
+                elif match_expr and sort == "relevance":
                     ordering = "bm25(metadata_fts) ASC," + ordering
                 rows = read("SELECT d.id,d.document FROM " + from_sql + clause + " ORDER BY " + ordering + " LIMIT ? OFFSET ?",
                             (*values, limit + 1, offset))
@@ -761,7 +858,8 @@ def routes(catalog=None, *, resource_provider=None):
                 value = {"paper": paper}
             else:
                 options = {key: params[key] for key in ("field", "sort", "view", "k", "terms", "degree", "institution", "major",
-                                                        "clc", "year_from", "year_to", "totals", "advisor", "has_fulltext") if key in params}
+                                                        "clc", "year_from", "year_to", "totals", "advisor", "has_fulltext",
+                                                        "cnki_flag", "fund_filter", "special_topic") if key in params}
                 value = await run_in_threadpool(catalog.search, params.get("q", ""), int(params.get("limit", 20)), params.get("cursor"), **options)
             return JSONResponse(value, headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
         except CatalogNotFound as exc:

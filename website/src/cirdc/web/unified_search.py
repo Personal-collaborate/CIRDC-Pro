@@ -15,7 +15,7 @@ VALID_SOURCES = ('ieee', 'arxiv', 'cnki')
 VALID_FIELDS = ('all', 'title', 'authors', 'abstract', 'keywords', 'body', 'categories', 'advisor', 'institution', 'major', 'clc')
 IEEE_FIELDS = {'all', 'title', 'authors', 'abstract', 'keywords', 'body'}
 ARXIV_FIELDS = {'all', 'title', 'authors', 'abstract', 'categories'}
-VALID_SORTS = ('relevance', 'year')
+VALID_SORTS = ('relevance', 'year', 'cited', 'downloads')
 VALID_VIEWS = ('', 'all', 'top')
 VALID_TERMS = ('', 'expand', 'exact')
 VALID_TOTALS = ('', 'include', 'defer', 'only')
@@ -23,7 +23,8 @@ VALID_TOP_K = {10, 20, 50, 100}
 IEEE_FILTER_KEYS = ('venue', 'venue_any', 'venue_tags', 'kind', 'publication', 'author_id', 'author_source',
                     'author_unidentified', 'abstract_state', 'keywords_state')
 CNKI_FIELDS = {'all', 'title', 'authors', 'abstract', 'keywords', 'body', 'advisor', 'institution', 'major', 'clc'}
-CNKI_FILTER_KEYS = ('degree', 'institution', 'advisor', 'major', 'clc', 'has_fulltext')
+CNKI_FILTER_KEYS = ('degree', 'institution', 'advisor', 'major', 'clc', 'has_fulltext',
+                    'cnki_flag', 'fund_filter', 'special_topic')
 RRF_K = 60
 
 
@@ -298,6 +299,9 @@ def unified_search(
     if normalized_view == 'top':
         sort = 'relevance'
 
+    metric_field = {'cited': 'quote_count', 'downloads': 'download_count'}.get(sort)
+    downstream_sort = 'year' if metric_field else sort
+
     terms = str(params.get('terms') or 'expand').strip().lower()
     if terms not in VALID_TERMS:
         raise ValueError('invalid_terms')
@@ -408,7 +412,7 @@ def unified_search(
             ieee_params: dict[str, Any] = {
                 'q': english_query,
                 'field': field,
-                'sort': sort,
+                'sort': downstream_sort,
                 'view': normalized_view,
                 'k': str(top_k),
                 'terms': terms or 'expand',
@@ -456,7 +460,7 @@ def unified_search(
                         arxiv_catalog,
                         query=english_query,
                         field=field,
-                        sort=sort,
+                        sort=downstream_sort,
                         view=normalized_view,
                         top_k=top_k,
                         terms=terms,
@@ -518,7 +522,11 @@ def unified_search(
                 if use_rrf:
                     return (1.0 / (RRF_K + consumed[name] + positions[name] + 1), _item_year(item),
                             {'ieee': 1, 'arxiv': 0, 'cnki': -1}[name])
-                return _chronological_key(name, item)
+                chronological = _chronological_key(name, item)
+                if metric_field:
+                    value = item.get(metric_field) if name == 'cnki' else None
+                    return (value is not None, value or 0, *chronological)
+                return chronological
             name = max(candidates, key=rank)
             entry = entries[name][positions[name]]
             item = {**entry[0], 'source': name}

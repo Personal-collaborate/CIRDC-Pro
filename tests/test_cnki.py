@@ -183,10 +183,8 @@ def test_notefirst_rejects_xxe_entities(tmp_path):
         '<Bibliographies><Bibliography><PrimaryTitle><Title>&xxe;</Title></PrimaryTitle></Bibliography></Bibliographies>',
         encoding='utf-8',
     )
-    records = list(importers.iter_records(malicious, fmt='notefirst'))
-    # External entity must NOT be resolved to /etc/passwd contents
-    for rec, *_ in records:
-        assert 'root:' not in (rec.get('title') or '')
+    with pytest.raises(ValueError, match='DTD is unsupported'):
+        list(importers.iter_records(malicious, fmt='notefirst'))
 
 
 def test_real_cnki_refworks_indented_no_space_a1_and_link_doi(tmp_path):

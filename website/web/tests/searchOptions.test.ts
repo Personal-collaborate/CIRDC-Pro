@@ -19,3 +19,7 @@ test('the most-relevant view replaces the sort and names its size',()=>{
  assert.deepEqual(changedSearchOptions({...base,view:'top',sort:'year'},fields,'relevance',sortLabel,t),['最相关 · 前 20 篇']);
  assert.deepEqual(changedSearchOptions({...base,view:'top',k:'50'},fields,'relevance',sortLabel,t),['最相关 · 前 50 篇']);
 });
+
+test('a CNKI download sort appears in the collapsed search options summary',()=>{
+ assert.deepEqual(changedSearchOptions({...base,sort:'downloads'},fields,'relevance',()=> '下载频次',t),['下载频次']);
+});

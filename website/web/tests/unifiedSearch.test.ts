@@ -63,3 +63,19 @@ test('configured CNKI joins defaults, legacy links and source-specific filters',
  assert.equal(fieldOnlySource('body',['ieee','arxiv','cnki']),null);
  assert.equal(fieldOnlySource('body',['arxiv','cnki']),'cnki');
 });
+
+test('CNKI native filters travel together and metric sorts require a single CNKI source in the UI',()=>{
+ const sources= ['ieee','arxiv','cnki'] as const;
+ const url='?sources=cnki&sort=cited&cnki_flag=excellent,hot&fund_filter=nsfc&special_topic=微电子学';
+ const filters=filtersFromSearch(url,'25',[...sources]);
+ const params=requestParams(filters,()=>[]);
+ assert.equal(params.get('sort'),'cited');
+ assert.equal(params.get('cnki_flag'),'excellent,hot');
+ assert.equal(params.get('fund_filter'),'nsfc');
+ assert.equal(params.get('special_topic'),'微电子学');
+ const mixed=filtersFromSearch(url.replace('sources=cnki','sources=ieee,cnki'),'25',[...sources]);
+ assert.equal(mixed.sort,'');
+ assert.equal(requestParams(mixed,()=>[]).get('sort'),'year');
+ const ieee=requestParams({...filters,sources:'ieee',sort:''},()=>[]);
+ for(const key of ['cnki_flag','fund_filter','special_topic'])assert.equal(ieee.has(key),false);
+});

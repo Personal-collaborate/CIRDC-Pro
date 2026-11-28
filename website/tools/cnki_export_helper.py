@@ -19,7 +19,7 @@ MAX_JITTER_SECONDS = 15.0
 URL_SIGNALS = ('/verify', 'captcha', 'verifycode', 'login', 'passport')
 TEXT_SIGNALS = ('captcha', '滑块', '安全验证', '人机验证', '请完成验证', 'verify', 'login', '账号登录')
 STOP_WORDS = {'q', 'quit', 'exit'}
-EXPORT_EXTENSIONS = {'.xml', '.txt', '.jsonl', '.csv'}
+EXPORT_EXTENSIONS = {'.xml', '.txt', '.jsonl', '.csv', '.xls', '.xlsx'}
 QUERY_CONTROL = 'textarea#expertvalue, textarea[name="expertvalue"], textarea[placeholder*="检索式"]'
 SEARCH_CONTROL = ('button:text-is("检索"), a:text-is("检索"), '
                   'input[type="button"][value="检索"], input[type="submit"][value="检索"]')

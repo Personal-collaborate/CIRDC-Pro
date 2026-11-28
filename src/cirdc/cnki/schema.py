@@ -234,6 +234,25 @@ CREATE TABLE IF NOT EXISTS observations (
     observed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(paper_id,source,raw_hash));
 """
 
+SQLITE_NATIVE_COLUMNS = {
+    'quote_count': 'INTEGER',
+    'download_count': 'INTEGER',
+    'pcsi': 'REAL',
+    'is_excellent': 'INTEGER NOT NULL DEFAULT 0',
+    'is_highly_cited': 'INTEGER NOT NULL DEFAULT 0',
+    'is_hot': 'INTEGER NOT NULL DEFAULT 0',
+    'is_online_first': 'INTEGER NOT NULL DEFAULT 0',
+    'has_fund': 'INTEGER NOT NULL DEFAULT 0',
+    'fund_level': 'TEXT',
+    'album': 'TEXT',
+    'special_topic': 'TEXT',
+    'sub_topic': 'TEXT',
+    'degree_type': 'TEXT',
+    'publish_date': 'TEXT',
+    'page_count': 'INTEGER',
+    'file_size_kb': 'INTEGER',
+}
+
 SQLITE_DOCUMENT_COLUMNS = {
     'kns_filename': 'TEXT', 'unit_code': 'TEXT', 'issue_code': 'TEXT',
     'dedup_fingerprint': "TEXT NOT NULL DEFAULT ''",
@@ -243,6 +262,7 @@ SQLITE_DOCUMENT_COLUMNS = {
     'raw_ref': "TEXT NOT NULL DEFAULT ''", 'batch_id': "TEXT NOT NULL DEFAULT ''",
     'normalizer_version': "TEXT NOT NULL DEFAULT ''", 'revision_count': 'INTEGER NOT NULL DEFAULT 0',
     'index_dirty': 'INTEGER NOT NULL DEFAULT 1', 'shard_dirty': 'INTEGER NOT NULL DEFAULT 0',
+    **SQLITE_NATIVE_COLUMNS,
 }
 
 
@@ -273,4 +293,8 @@ CREATE TABLE IF NOT EXISTS paper_advisors (
 CREATE INDEX IF NOT EXISTS advisor_institution_year ON paper_advisors(institution,advisor_name,degree_year,degree,paper_id);
 CREATE INDEX IF NOT EXISTS advisor_name_year ON paper_advisors(advisor_name,institution,degree_year,paper_id);
 CREATE INDEX IF NOT EXISTS advisor_unit_year ON paper_advisors(unit_code,advisor_name,degree_year,paper_id);
+CREATE INDEX IF NOT EXISTS docs_quote_count ON documents(quote_count DESC, degree_year DESC, id DESC);
+CREATE INDEX IF NOT EXISTS docs_download_count ON documents(download_count DESC, degree_year DESC, id DESC);
+CREATE INDEX IF NOT EXISTS docs_fund_level ON documents(fund_level, degree_year DESC, id DESC);
+CREATE INDEX IF NOT EXISTS docs_special_topic ON documents(special_topic, degree_year DESC, id DESC);
 """

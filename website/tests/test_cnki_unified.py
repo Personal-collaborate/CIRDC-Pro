@@ -11,10 +11,12 @@ from cirdc.web import app as web_app, cnki_agent
 from cirdc.web.agent_mcp import ResearchMCP
 from cirdc.web.app import create_app
 from cirdc.web.unified_search import unified_search
-from test_cnki_reader import cnki_catalog  # noqa: F401
-from test_cnki_resources_web import reading, _rehash, _snapshot  # noqa: F401
+from test_cnki_reader import native_rows
+from test_cnki_reader import cnki_catalog as cnki_catalog  # noqa: PLC0414 - pytest fixture re-export
+from test_cnki_resources_web import _rehash, _snapshot
+from test_cnki_resources_web import reading as reading  # noqa: PLC0414 - pytest fixture re-export
 from test_unified_search import FakeArxivCatalog, SAMPLE_ARXIV, SAMPLE_IEEE, make_fake_ieee
-from test_web import website  # noqa: F401
+from test_web import website as website  # noqa: PLC0414 - pytest fixture re-export
 from test_web_personal import register
 
 
@@ -100,6 +102,11 @@ def test_cnki_account_favorites_and_current_app_routes(website, cnki_catalog, mo
     assert listing['items'][0]['version'] == 0
     assert client.get('/api/me/favorites/state?keys=cnki:1').json()['items'] == {'cnki:1': identity}
     assert client.get('/api/cnki/papers/1').status_code == 200
+    native_rows(cnki_catalog)
+    matches = client.get('/api/search/unified', params={'sources': 'cnki', 'sort': 'cited', 'cnki_flag': 'excellent',
+                                                        'fund_filter': 'nsfc', 'special_topic': '射频'})
+    assert matches.status_code == 200
+    assert [row['paper_id'] for row in matches.json()['items']] == ['1']
     assert client.get('/cnki/papers/1').status_code == 200
     assert '<meta name="cirdc-cnki" content="enabled">' in client.get('/').text
     assert client.get('/api/agent/v1/capabilities').json()['sources']['cnki']['read_only']
@@ -143,3 +150,23 @@ def test_cnki_mcp_tools_are_optional_readonly_and_call_real_routes(cnki_catalog,
     ctx = SimpleNamespace(request_context=SimpleNamespace(request=SimpleNamespace(base_url='http://localhost/', client=('127.0.0.1', 0), headers={})))
     found = asyncio.run(bridge.request(ctx, '/papers', params={'q': 'LNA'}, prefix='/api/cnki'))
     assert found['items'] and found['http_status'] == 200
+
+
+@pytest.mark.parametrize(('sort', 'expected'), [('cited', ['1', '2']), ('downloads', ['2', '1'])])
+def test_mixed_native_sort_uses_year_for_non_cnki_sources(cnki_catalog, sort, expected):
+    native_rows(cnki_catalog)
+    calls = []
+    ieee = make_fake_ieee(SAMPLE_IEEE, calls=calls)
+    arxiv = FakeArxivCatalog(SAMPLE_ARXIV)
+    result = unified_search({'sort': sort, 'limit': '2', 'cnki_flag': 'excellent,highly_cited'},
+                            ieee_search=ieee, arxiv_catalog=arxiv, cnki_catalog=cnki_catalog)
+    assert [(item['source'], item['paper_id']) for item in result['items']] == [('cnki', item) for item in expected]
+    assert calls[-1]['sort'] == arxiv.calls[-1]['sort'] == 'year'
+    assert 'cnki_flag' not in calls[-1]
+    cursor = result['next_cursor']
+    with pytest.raises(ValueError, match='invalid_cursor'):
+        unified_search({'sort': sort, 'cursor': cursor, 'cnki_flag': 'hot'},
+                       ieee_search=ieee, arxiv_catalog=arxiv, cnki_catalog=cnki_catalog)
+    rest = unified_search({'sort': sort, 'cursor': cursor, 'cnki_flag': 'excellent,highly_cited'},
+                          ieee_search=ieee, arxiv_catalog=arxiv, cnki_catalog=cnki_catalog)
+    assert len(rest['items']) == 7 and all(item['source'] != 'cnki' for item in rest['items'])

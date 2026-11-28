@@ -17,7 +17,7 @@ from starlette.routing import Route
 CHUNK_LIMIT = 8 * 1024 * 1024
 FILE_LIMIT = 512 * 1024 * 1024
 LANES = {
-    'exports': {'.xml', '.txt', '.jsonl', '.csv'},
+    'exports': {'.xml', '.txt', '.jsonl', '.csv', '.xls', '.xlsx'},
     'files': {'.caj', '.nh', '.kdh', '.pdf'},
 }
 IGNORED_SUFFIXES = ('.part', '.tmp', '.crdownload', '.ready', '.lock', '.receipt.json', '.error.json')

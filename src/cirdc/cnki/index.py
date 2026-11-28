@@ -6,7 +6,17 @@ from pathlib import Path
 
 from .cjk import fts_expression, index_text, parse_query
 from .model import encode, split_list
-from .schema import REFERENCE_COLUMNS, SQLITE_DDL, SQLITE_DOCUMENT_COLUMNS
+from .native_attrs import (
+    FLAG_FIELDS,
+    extract_native_flags,
+    normalize_date,
+    parse_file_size_kb,
+    parse_float_metric,
+    parse_funds,
+    parse_int_metric,
+    parse_pages_and_count,
+)
+from .schema import REFERENCE_COLUMNS, SQLITE_DDL, SQLITE_DOCUMENT_COLUMNS, SQLITE_NATIVE_COLUMNS
 
 FTS_COLUMNS = ('title', 'author', 'advisor', 'institution', 'major', 'keywords', 'abstract', 'clc')
 
@@ -32,9 +42,19 @@ def open_index(path, *, readonly=False, database_id=None):
             probe.close()
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path, timeout=30)
+    try:
+        _initialize_index(db)
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
+def _initialize_index(db):
     db.execute('PRAGMA journal_mode=WAL')
     db.execute('PRAGMA synchronous=FULL')
     db.executescript('''
+        BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS identity(
             singleton INTEGER PRIMARY KEY,
             database_id TEXT NOT NULL,
@@ -73,17 +93,25 @@ def open_index(path, *, readonly=False, database_id=None):
             tokenize='unicode61 remove_diacritics 2'
         );
     ''')
-    columns = {row[1] for row in db.execute('PRAGMA table_info(documents)')}
-    for name, declaration in SQLITE_DOCUMENT_COLUMNS.items():
-        if name not in columns:
-            db.execute(f'ALTER TABLE documents ADD COLUMN {name} {declaration}')
-    advisors_present = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_advisors'").fetchone()
-    db.executescript(SQLITE_DDL)
-    if not advisors_present:
-        for row_id, document, deleted in db.execute('SELECT id,document,deleted FROM documents').fetchall():
-            _update_advisors(db, row_id, json.loads(document), bool(deleted))
-    db.execute("INSERT INTO metadata_fts(metadata_fts, rank) VALUES('rank', 'bm25(10, 4, 3, 4, 4, 6, 1, 5)')")
-    return db
+    with db:
+        columns = {row[1] for row in db.execute('PRAGMA table_info(documents)')}
+        added = SQLITE_DOCUMENT_COLUMNS.keys() - columns
+        for name, declaration in SQLITE_DOCUMENT_COLUMNS.items():
+            if name in added:
+                db.execute(f'ALTER TABLE documents ADD COLUMN {name} {declaration}')
+        advisors_present = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_advisors'").fetchone()
+        for statement in SQLITE_DDL.split(';'):
+            if statement.strip():
+                db.execute(statement)
+        if added & SQLITE_NATIVE_COLUMNS.keys() or not advisors_present:
+            for row_id, document, deleted in db.execute('SELECT id,document,deleted FROM documents'):
+                doc = json.loads(document)
+                _update_native(db, row_id, doc)
+                _update_metadata_fts(db, row_id, doc, bool(deleted))
+                if not advisors_present:
+                    _update_advisors(db, row_id, doc, bool(deleted))
+        db.execute("INSERT INTO metadata_fts(metadata_fts, rank) VALUES('rank', 'bm25(10, 4, 3, 4, 4, 6, 1, 5)')")
 
 
 def bind_index(db, identity):
@@ -95,15 +123,12 @@ def bind_index(db, identity):
 
 
 def _upsert_index_row(db, row_id, doc, content_hash, deleted=False):
-    db.execute('DELETE FROM metadata_fts WHERE rowid=?', (row_id,))
     advisors = '; '.join(doc.get('advisors') or [])
     clc = '; '.join(doc.get('clc_codes') or [])
     kw_list = list(doc.get('keywords') or []) + [
         k for k in (doc.get('keywords_en') or []) if k not in (doc.get('keywords') or [])
     ]
     keywords = '; '.join(kw_list)
-    title_combined = ' '.join(x for x in (doc.get('title'), doc.get('title_en')) if x)
-    abstract_combined = ' '.join(x for x in (doc.get('abstract'), doc.get('abstract_en')) if x)
     db.execute(
         '''INSERT INTO documents(
            id, cnki_id, db_code, filename, degree, title, title_en, author, advisors,
@@ -129,23 +154,48 @@ def _upsert_index_row(db, row_id, doc, content_hash, deleted=False):
     extra = ('kns_filename', 'unit_code', 'issue_code', 'dedup_fingerprint', 'abstract_state', 'keywords_state')
     db.execute('UPDATE documents SET ' + ','.join(key + '=?' for key in extra) + ' WHERE id=?',
                (*(doc.get(key) for key in extra), row_id))
+    _update_native(db, row_id, doc)
     _update_advisors(db, row_id, doc, deleted)
-    if not deleted:
-        db.execute(
-            '''INSERT INTO metadata_fts(rowid, title, author, advisor, institution, major, keywords, abstract, clc)
-               VALUES (?,?,?,?,?,?,?,?,?)''',
-            (
-                row_id,
-                index_text(title_combined),
-                index_text(doc.get('author') or ''),
-                index_text(advisors),
-                index_text(doc.get('institution') or ''),
-                index_text(doc.get('major') or ''),
-                index_text(keywords),
-                index_text(abstract_combined),
-                index_text(clc),
-            ),
-        )
+    _update_metadata_fts(db, row_id, doc, deleted)
+
+
+def _update_native(db, row_id, doc):
+    flags = extract_native_flags(doc)
+    fund, _, fund_level = parse_funds(doc.get('fund'), doc.get('funds'))
+    _, page_count = parse_pages_and_count(doc.get('pages'), doc.get('page_count'))
+    attrs = {key: doc.get(key) for key in SQLITE_NATIVE_COLUMNS}
+    attrs.update(
+        quote_count=parse_int_metric(doc.get('quote_count')),
+        download_count=parse_int_metric(doc.get('download_count')),
+        pcsi=parse_float_metric(doc.get('pcsi')),
+        fund_level=doc.get('fund_level') or fund_level,
+        has_fund=int(bool(fund or doc.get('fund_level'))),
+        publish_date=normalize_date(doc.get('publish_date')),
+        page_count=page_count,
+        file_size_kb=parse_file_size_kb(doc.get('file_size_kb', doc.get('file_size'))),
+    )
+    attrs.update({name: int(flag in flags) for flag, name in FLAG_FIELDS.items()})
+    db.execute('UPDATE documents SET ' + ','.join(key + '=?' for key in attrs) + ' WHERE id=?',
+               (*attrs.values(), row_id))
+
+
+def _update_metadata_fts(db, row_id, doc, deleted):
+    db.execute('DELETE FROM metadata_fts WHERE rowid=?', (row_id,))
+    if deleted:
+        return
+    title = ' '.join(filter(None, (doc.get('title'), doc.get('title_en'))))
+    abstract = ' '.join(filter(None, (doc.get('abstract'), doc.get('abstract_en'))))
+    major = ' '.join(filter(None, (doc.get(key) for key in ('major', 'album', 'special_topic', 'sub_topic', 'degree_type'))))
+    fund, _, _ = parse_funds(doc.get('fund'), doc.get('funds'))
+    keywords = split_list(doc.get('keywords')) + split_list(doc.get('keywords_en'))
+    fields = (title, doc.get('author') or '', ' '.join(split_list(doc.get('advisors'))),
+              doc.get('institution') or '', major, ' '.join(dict.fromkeys([*keywords, fund or ''])),
+              abstract, ' '.join(split_list(doc.get('clc_codes'))))
+    db.execute(
+        '''INSERT INTO metadata_fts(rowid, title, author, advisor, institution, major, keywords, abstract, clc)
+           VALUES (?,?,?,?,?,?,?,?,?)''',
+        (row_id, *(index_text(field) for field in fields)),
+    )
 
 
 def build(store, job_id):

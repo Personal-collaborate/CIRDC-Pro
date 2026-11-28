@@ -12,12 +12,14 @@ from pathlib import Path
 
 from .cnki import (
     CJK_CHAR,
+    METRIC_SORTS,
     SEGMENT,
     Catalog,
     _data,
     _describe,
     _fold,
     _fts_expression,
+    _native_column,
     _normalize,
     _parse_query,
     _tokenize,
@@ -330,11 +332,13 @@ def search_body(catalog, query, *, limit, offset, signature, sort, view, top, te
     if not groups or not coverage["enabled"]:
         return result
 
-    where, values = catalog._search_filters(**filters)
     with _snapshot_uri(fulltext_path(catalog.config)) as uri, closing(catalog.index_connection()) as db:
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(documents)")}
+        where, values = catalog._search_filters(columns, **filters)
+        metric = _native_column(columns, METRIC_SORTS[sort]) if sort in METRIC_SORTS else "NULL"
         db.execute("ATTACH DATABASE ? AS ft", (uri,))
         # FTS5 rank must be read per hit. SQLite disallows MIN(bm25(...)) in grouped queries.
-        rows = db.execute("""SELECT p.*, f.render_version AS version, d.degree_year, rank AS score
+        rows = db.execute(f"""SELECT p.*, f.render_version AS version, d.degree_year, rank AS score, {metric} AS metric
             FROM ft.passage_search JOIN ft.passages p ON p.id=passage_search.rowid
             JOIN ft.documents f ON f.paper_id=p.paper_id JOIN main.documents d ON d.id=f.paper_id AND d.cnki_id=f.cnki_id
             WHERE passage_search MATCH ? AND """ + " AND ".join(where), (_fts_expression(groups), *values))
@@ -345,7 +349,7 @@ def search_body(catalog, query, *, limit, offset, signature, sort, view, top, te
                 continue
             pid = row["paper_id"]
             paper = papers.setdefault(pid, {"id": pid, "year": row["degree_year"] or 0, "count": 0,
-                                           "best": row["score"], "hits": []})
+                                           "best": row["score"], "metric": row["metric"], "hits": []})
             paper["count"] += 1
             paper["best"] = min(paper["best"], row["score"])
             # Every verified hit covers all groups. Prefer non-heading leaves, then document order.
@@ -361,7 +365,12 @@ def search_body(catalog, query, *, limit, offset, signature, sort, view, top, te
             return result
         def order(paper):
             year_order = (-paper["year"], -paper["id"])
-            return (-paper["count"], paper["best"], *year_order) if sort == "relevance" or view == "top" else year_order
+            if sort == "relevance" or view == "top":
+                return (-paper["count"], paper["best"], *year_order)
+            if sort in METRIC_SORTS:
+                metric = paper["metric"]
+                return (metric is None, -(metric or 0), *year_order)
+            return year_order
         limit = top if view == "top" else limit
         for position, paper in enumerate(sorted(papers.values(), key=order)[offset:offset + limit], offset + 1):
             pid = paper["id"]

@@ -1,6 +1,6 @@
 """Multi-format parsers for CNKI master's and doctoral dissertation exports.
 
-Supports RefWorks (.txt), EndNote (.enw), NoteFirst (.xml), RIS (.ris), CSV/TSV, and JSONL.
+Supports RefWorks (.txt), EndNote (.enw), NoteFirst (.xml), RIS (.ris), Excel, CSV/TSV, and JSONL.
 XML parsing disables DTD/external entities and network access.
 """
 import csv
@@ -12,7 +12,23 @@ from pathlib import Path
 
 from lxml import etree
 
-SUPPORTED_FORMATS = ('auto', 'refworks', 'endnote', 'notefirst', 'ris', 'csv', 'jsonl')
+from .native_attrs import (
+    FLAG_FIELDS,
+    OLE_MAGIC,
+    ZIP_MAGIC,
+    decode_tabular,
+    detect_tabular_variant,
+    extract_native_flags,
+    honor_value_enabled,
+    is_markup_table,
+    normalize_date,
+    parse_biff_xls_rows,
+    parse_html_table_rows,
+    parse_xlsx_rows,
+    parse_xml,
+)
+
+SUPPORTED_FORMATS = ('auto', 'refworks', 'endnote', 'notefirst', 'ris', 'csv', 'xls', 'xlsx', 'jsonl')
 
 CSV_ALIASES = {
     'cnki_id': ('cnki_id', 'id', '编号', '唯一标识'),
@@ -36,22 +52,127 @@ CSV_ALIASES = {
     'abstract_en': ('abstract_en', '英文摘要'),
     'doi': ('doi', 'DOI'),
     'cnki_url': ('cnki_url', 'url', 'link', '链接', '网址', '原文链接'),
-    'fund': ('fund', '基金', '资助基金'),
+    'quote_count': ('quote_count', 'quote', 'cited', 'citation_count', 'citations', '被引', '被引频次', '被引次数', '引用次数'),
+    'download_count': ('download_count', 'download', 'downloads', '下载', '下载频次', '下载次数'),
+    'pcsi': ('pcsi', '综合指数', 'pcsi指数'),
+    'native_flags': ('native_flags', 'flags', 'honors', 'honor', 'tags', '标识', '荣誉', '特色标识', '论文标识', '备注', 'note'),
+    'fund': ('fund', 'funds', '基金', '资助基金', '基金资助', '基金项目'),
+    'album': ('album', '专辑', '专辑名称'),
+    'special_topic': ('special_topic', 'topic', '专题', '专题名称'),
+    'sub_topic': ('sub_topic', '专题子栏目', '子栏目'),
+    'degree_type': ('degree_type', '学位名称', '专业学位', '学位类别'),
+    'publish_date': ('publish_date', 'pub_date', '公开日期', '网络出版日期', '出版日期', '发表日期', '上网日期'),
+    'defense_date': ('defense_date', '答辩日期', '学位授予日期', '授予日期'),
     'pages': ('pages', '页数', '页码'),
+    'page_count': ('page_count', '总页数'),
+    'file_size_kb': ('file_size_kb', 'file_size', 'filesize', 'size', '大小', '文件大小'),
+    'issn_or_cn': ('issn_or_cn', 'issn', 'cn', '标准刊号', '国际标准刊号', '国内统一刊号'),
+    'language': ('language', 'lang', '语种', '语言'),
     'source_database': ('source_database', '数据库', '来源库'),
 }
+
+
+HONOR_HEADERS = {
+    '优秀论文': 'is_excellent', '优秀学位论文': 'is_excellent',
+    '优秀博士学位论文': 'is_excellent', '优秀硕士学位论文': 'is_excellent',
+    '全国百篇': 'is_excellent', '获奖论文': 'is_excellent', '精选论文': 'is_excellent',
+    '高被引': 'is_highly_cited', '高被引论文': 'is_highly_cited',
+    '热点': 'is_hot', '热点论文': 'is_hot', '高pcsi': 'is_hot', '高下载': 'is_hot',
+    '网络首发': 'is_online_first', '优先出版': 'is_online_first',
+    **{flag: key for flag, key in FLAG_FIELDS.items()},
+    **{key: key for key in FLAG_FIELDS.values()},
+}
+
+_HEADER_LOOKUP = {alias.casefold(): key for key, aliases in CSV_ALIASES.items() for alias in aliases}
+_NATIVE_KEYS = ('quote_count', 'download_count', 'pcsi', 'native_flags', 'fund', 'album', 'special_topic',
+                'sub_topic', 'degree_type', 'publish_date', 'defense_date', 'pages', 'page_count',
+                'file_size_kb', 'issn_or_cn', 'language')
+
+
+def _header_key(header):
+    return re.sub(r'\s+', '', (header or '').strip().lstrip('\ufeff')).casefold()
+
+
+def _row_fields(fields):
+    record = {}
+    for header, raw in fields:
+        key = _header_key(header)
+        value = (raw or '').strip() if isinstance(raw, str) else ''
+        if not value:
+            continue
+        if key in HONOR_HEADERS:
+            field = HONOR_HEADERS[key]
+            flag = next(flag for flag, column in FLAG_FIELDS.items() if column == field)
+            if honor_value_enabled(value) or flag in extract_native_flags({'note': value}):
+                record[field] = True
+        field = _HEADER_LOOKUP.get(key)
+        if field == 'native_flags':
+            record.setdefault(field, []).append(value)
+        elif field in ('fund', 'issn_or_cn'):
+            if value not in record.get(field, '').split('; '):
+                record[field] = '; '.join(filter(None, (record.get(field), value)))
+        elif field and field not in record:
+            record[field] = value
+    return record
+
+
+def _tagged_native(*, notes=(), start=(), end=(), standard_number=(), language=()):
+    # Preserve semicolons within a value unless they start another named field.
+    named = []
+    unlabelled = []
+    for note in notes:
+        key = None
+        parts = []
+        for part in re.split(r'[;；\n]+', note):
+            pair = re.split(r'[:：=]', part, maxsplit=1)
+            header = _header_key(pair[0])
+            recognized = _HEADER_LOOKUP.get(header) in _NATIVE_KEYS or header in HONOR_HEADERS
+            if len(pair) == 2 and recognized:
+                if key:
+                    named.append((key, '; '.join(parts)))
+                key, parts = pair[0], [pair[1]]
+            elif key and extract_native_flags({'note': part}):
+                unlabelled.append(part)
+            elif key:
+                parts.append(part)
+            else:
+                unlabelled.append(part)
+        if key:
+            named.append((key, '; '.join(parts)))
+    native = _row_fields(named)
+    if start and not native.get('pages'):
+        native['pages'] = start[0] + ('-' + end[0] if end and end[0] != start[0] else '')
+    if standard_number:
+        native.setdefault('issn_or_cn', '; '.join(standard_number))
+    if language:
+        native.setdefault('language', language[0])
+    if unlabelled:
+        native['note'] = unlabelled
+    return native
 
 
 def _record_hash(payload):
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
 
-def detect_format(path, text):
+def detect_format(path, text=None, raw_bytes=None):
     suffix = Path(path).suffix.lower()
-    head = text.lstrip('\ufeff').lstrip()[:600]
+    if raw_bytes is not None:
+        if raw_bytes.startswith(ZIP_MAGIC):
+            return 'xlsx'
+        if raw_bytes.startswith(OLE_MAGIC):
+            return 'xls'
+    if suffix in ('.xls', '.xlsx'):
+        return suffix[1:]
+    if text is None and raw_bytes is not None:
+        text = decode_tabular(raw_bytes)
+    sample = (text or '').lstrip('\ufeff').lstrip()
+    head = sample[:8192]
     if suffix == '.jsonl' or suffix == '.ndjson':
         return 'jsonl'
-    if suffix == '.xml' or head.startswith('<?xml') or head.startswith('<Bibliographies'):
+    if head.startswith('<') and is_markup_table(head):
+        return 'xls'
+    if suffix == '.xml' or head.startswith(('<?xml', '<Bibliograph')):
         return 'notefirst'
     if suffix == '.enw' or re.search(r'^%0\s+', head, re.M):
         return 'endnote'
@@ -63,6 +184,9 @@ def detect_format(path, text):
         return 'refworks'
     if head.startswith('{'):
         return 'jsonl'
+    first = next(csv.reader(io.StringIO(sample), delimiter=_delimiter(sample)), [])
+    if any(_HEADER_LOOKUP.get(_header_key(col)) in ('title', 'title_en') for col in first):
+        return 'csv'
     raise ValueError('Unable to detect CNKI export format; pass --format explicitly')
 
 
@@ -137,9 +261,23 @@ def parse_refworks(text, ref_prefix):
             'doi': (fields.get('DO') or [''])[0],
             'cnki_url': (fields.get('LK') or fields.get('UL') or [''])[0],
             'source_database': (fields.get('DS') or fields.get('DB') or ['CNKI'])[0],
-            'pages': (fields.get('SP') or [''])[0],
             'language': language,
         }
+        free_dates, attrs = [], list(fields.get('NO', []))
+        for value in fields.get('FD', []):
+            if re.search(r'基金|\bNSFC\b|foundation|\bfunding\b', value, re.IGNORECASE) and not re.search(r'[:：=]', value):
+                attrs.append('fund: ' + value)
+            else:
+                free_dates.append(value)
+                attrs.append(value)
+        record.update(_tagged_native(notes=attrs, start=fields.get('SP', ()),
+                                     end=fields.get('EP') or fields.get('OP', ()),
+                                     standard_number=fields.get('SN', ())))
+        year = record['degree_year']
+        for value in (*free_dates, *(f'{year}-{value}' for value in free_dates if re.fullmatch(r'\d{4}', year)), year):
+            if date_value := normalize_date(value):
+                record.setdefault('publish_date', date_value)
+                break
         yield record, f'{ref_prefix}#record={idx}', _record_hash(raw_blob), 'refworks'
 
 
@@ -187,6 +325,10 @@ def parse_endnote(text, ref_prefix):
             'clc_codes': '; '.join(fields.get('L', [])),
             'source_database': (fields.get('W') or ['CNKI'])[0],
         }
+        record.update(_tagged_native(notes=fields.get('Z', ()), start=fields.get('P', ()),
+                                     standard_number=fields.get('@', ()), language=fields.get('G', ())))
+        if date_value := normalize_date((fields.get('8') or [''])[0]):
+            record.setdefault('publish_date', date_value)
         yield record, f'{ref_prefix}#record={idx}', _record_hash(raw_blob), 'endnote'
 
 
@@ -236,14 +378,24 @@ def parse_ris(text, ref_prefix):
             'cnki_url': (fields.get('UR') or [''])[0],
             'source_database': (fields.get('DB') or ['CNKI'])[0],
         }
+        record.update(_tagged_native(notes=fields.get('N1', ()), start=fields.get('SP', ()),
+                                     end=fields.get('EP', ()), standard_number=fields.get('SN', ()),
+                                     language=fields.get('LA', ())))
+        for value in fields.get('DA', []) + fields.get('Y1', []) + fields.get('PY', []):
+            if date_value := normalize_date(value.rstrip('/')):
+                record.setdefault('publish_date', date_value)
+                break
         yield record, f'{ref_prefix}#record={idx}', _record_hash(raw_blob), 'ris'
 
 
 def parse_notefirst(text, ref_prefix):
     """Parse CNKI NoteFirst XML export with hardened XML parser (no DTD/entities/network)."""
-    parser = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False, dtd_validation=False)
-    root = etree.fromstring(text.lstrip('\ufeff').encode('utf-8'), parser=parser)
-    nodes = root.xpath('.//Bibliography')
+    root = parse_xml(text)
+    # NoteFirst files may put their elements in a default namespace.
+    for element in root.iter():
+        if isinstance(element.tag, str):
+            element.tag = etree.QName(element).localname
+    nodes = root.xpath('descendant-or-self::Bibliography')
     for idx, node in enumerate(nodes, 1):
         def first(expr):
             vals = [v.strip() for v in node.xpath(expr) if v and v.strip()]
@@ -279,37 +431,52 @@ def parse_notefirst(text, ref_prefix):
             'cnki_url': first('.//Url/text()') or first('.//URL/text()'),
             'source_database': first('.//DatabaseProvider/text()') or 'CNKI',
         }
+        record.update(_notefirst_native(node))
         yield record, f'{ref_prefix}#record={idx}', _record_hash(raw_blob), 'notefirst'
+
+
+def _notefirst_native(node):
+    compact_keys = {key.replace('_', ''): key for key in _NATIVE_KEYS}
+    compact_aliases = {'pubdate': 'publish_date', 'filesize': 'file_size_kb',
+                       'funding': 'fund', 'citationcount': 'quote_count'}
+    values = {}
+    for element in node.iterdescendants():
+        if not isinstance(element.tag, str):
+            continue
+        tag = _header_key(element.tag)
+        match = compact_keys.get(tag) or compact_aliases.get(tag) or _HEADER_LOOKUP.get(tag)
+        if tag in HONOR_HEADERS:
+            match = tag
+        if match in _NATIVE_KEYS or tag in HONOR_HEADERS:
+            value = '; '.join(part.strip() for part in element.itertext() if part.strip())
+            if value:
+                values.setdefault(match, []).append(value)
+    return _row_fields((key, value) for key, parts in values.items() for value in dict.fromkeys(parts))
+
+
+def _delimiter(text):
+    header = text.lstrip().partition('\n')[0]
+    return '\t' if '\t' in header else ','
+
+
+def _parse_rows(rows, ref_prefix, source):
+    for idx, row in enumerate(rows, 1):
+        record = _row_fields(row.items())
+        if record.get('title') or record.get('title_en'):
+            raw_blob = json.dumps({key: val for key, val in row.items() if key is not None},
+                                  ensure_ascii=False, sort_keys=True)
+            yield record, f'{ref_prefix}#row={idx}', _record_hash(raw_blob), source
+
+
+def _csv_rows(text):
+    cleaned = text.lstrip('\ufeff\r\n')
+    return csv.DictReader(io.StringIO(cleaned), delimiter=_delimiter(cleaned))
 
 
 def parse_csv(text, ref_prefix):
     """Parse CSV/TSV dissertation tables with Chinese or English headers."""
-    cleaned = text.lstrip('\ufeff')
-    if not cleaned.strip():
-        return
-    delimiter = '\t' if '\t' in cleaned.splitlines()[0] and ',' not in cleaned.splitlines()[0] else ','
-    reader = csv.DictReader(io.StringIO(cleaned), delimiter=delimiter)
-    if not reader.fieldnames:
-        return
-    lookup = {}
-    for canonical, aliases in CSV_ALIASES.items():
-        for alias in aliases:
-            lookup[alias.lower()] = canonical
-    header_map = {}
-    for col in reader.fieldnames:
-        key = (col or '').strip().lower()
-        if key in lookup:
-            header_map[col] = lookup[key]
-    for idx, row in enumerate(reader, 1):
-        record = {}
-        for col, canonical in header_map.items():
-            val = (row.get(col) or '').strip()
-            if val and not record.get(canonical):
-                record[canonical] = val
-        if not record.get('title') and not record.get('title_en'):
-            continue
-        raw_blob = json.dumps(row, ensure_ascii=False, sort_keys=True)
-        yield record, f'{ref_prefix}#row={idx}', _record_hash(raw_blob), 'csv'
+    yield from _parse_rows(_csv_rows(text), ref_prefix, 'csv')
+
 
 
 def parse_jsonl(text, ref_prefix):
@@ -340,13 +507,21 @@ def iter_records(path, fmt='auto', *, ref_prefix=None, payload=None):
     if fmt not in SUPPORTED_FORMATS:
         raise ValueError(f'Unsupported CNKI import format: {fmt}')
     raw_bytes = path.read_bytes() if payload is None else payload
-    for encoding in ('utf-8-sig', 'gb18030'):
-        try:
-            text = raw_bytes.decode(encoding)
-            break
-        except UnicodeDecodeError:
-            continue
+    binary = raw_bytes.startswith((ZIP_MAGIC, OLE_MAGIC))
+    text = None if binary else decode_tabular(raw_bytes)
+    chosen = detect_format(path, text, raw_bytes) if fmt == 'auto' else fmt
+    prefix = ref_prefix or path.name
+    if chosen in ('xls', 'xlsx'):
+        variant = detect_tabular_variant(raw_bytes, path.suffix)
+        if variant == 'xlsx':
+            yield from _parse_rows(parse_xlsx_rows(raw_bytes), prefix, 'xlsx')
+        elif variant == 'biff_xls':
+            yield from _parse_rows(parse_biff_xls_rows(raw_bytes), prefix, 'xls')
+        elif variant == 'html_table':
+            yield from _parse_rows(parse_html_table_rows(text), prefix, chosen)
+        else:
+            yield from _parse_rows(_csv_rows(text), prefix, chosen)
+    elif text is None:
+        raise ValueError('Binary workbook requires an Excel import format')
     else:
-        raise ValueError(f'Could not decode {path.name} as UTF-8 or GB18030')
-    chosen = detect_format(path, text) if fmt == 'auto' else fmt
-    yield from PARSERS[chosen](text, ref_prefix or path.name)
+        yield from PARSERS[chosen](text, prefix)

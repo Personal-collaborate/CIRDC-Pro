@@ -120,7 +120,10 @@ def cnki_catalog(tmp_path):
             "CREATE VIRTUAL TABLE metadata_fts USING fts5(title, author, advisor, institution, major, keywords, abstract, clc, tokenize='unicode61 remove_diacritics 2')"
         )
         contract = _contract_module("schema")
-        db.executescript(contract.SQLITE_DDL)
+        # Exercise the read-only compatibility path before writer-side projection.
+        for statement in contract.SQLITE_DDL.split(";"):
+            if statement.strip() and not statement.lstrip().startswith("CREATE INDEX IF NOT EXISTS docs_"):
+                db.execute(statement)
         db.execute("ALTER TABLE documents ADD COLUMN unit_code TEXT")
         for i, doc in enumerate(docs, 1):
             advisors = "; ".join(doc["advisors"])
@@ -372,3 +375,83 @@ def test_malformed_database_document_is_service_failure(cnki_catalog):
         db.execute("UPDATE documents SET document='broken JSON' WHERE id=1")
     with TestClient(Starlette(routes=routes(cnki_catalog))) as client:
         assert client.get('/api/cnki/papers/1').status_code == 503
+
+
+def native_rows(catalog, *, projected=False):
+    records = (
+        {
+            "quote_count": 42, "download_count": 100, "pcsi": 1.6, "native_flags": ["excellent_thesis", "online_first"],
+            "fund": "国家自然科学基金(62174056)",
+            "funds": [{"name": "国家自然科学基金", "grant_no": "62174056", "level": "national"}],
+            "fund_level": "national", "album": "信息科技", "special_topic": "微电子学", "sub_topic": "射频",
+            "degree_type": "工学博士", "publish_date": "2024-06-15", "defense_date": "2024-05",
+            "pages": "1-142", "page_count": 142, "file_size_kb": 1850, "issn_or_cn": "1234-5678",
+        },
+        {
+            "quote_count": 0, "download_count": 1850, "native_flags": ["highly_cited"], "fund": "市科技基金",
+            "fund_level": "provincial", "special_topic": "微电子学", "sub_topic": "数据转换器",
+        },
+        {"native_flags": ["hot_paper"], "special_topic": "半导体技术"},
+    )
+    with sqlite3.connect(catalog.config["index_path"]) as db:
+        if projected:
+            for name, declaration in _contract_module("schema").SQLITE_NATIVE_COLUMNS.items():
+                db.execute(f"ALTER TABLE documents ADD COLUMN {name} {declaration}")
+        for paper_id, attrs in enumerate(records, 1):
+            doc = json.loads(db.execute("SELECT document FROM documents WHERE id=?", (paper_id,)).fetchone()[0])
+            db.execute("UPDATE documents SET document=? WHERE id=?", (json.dumps({**doc, **attrs}), paper_id))
+            if projected:
+                columns = {key: attrs.get(key) for key in (
+                    "quote_count", "download_count", "fund_level", "album", "special_topic", "sub_topic")}
+                columns.update(has_fund=int(bool(attrs.get("fund"))), is_excellent=int(paper_id == 1),
+                               is_online_first=int(paper_id == 1), is_highly_cited=int(paper_id == 2),
+                               is_hot=int(paper_id == 3))
+                db.execute("UPDATE documents SET " + ",".join(key + "=?" for key in columns) + " WHERE id=?",
+                           (*columns.values(), paper_id))
+
+
+@pytest.mark.parametrize("projected", [False, True])
+def test_native_routes_sort_filter_count_and_detail(cnki_catalog, projected):
+    native_rows(cnki_catalog, projected=projected)
+    index_file = Path(cnki_catalog.config["index_path"])
+    snapshot = index_file.read_bytes()
+    with TestClient(Starlette(routes=routes(cnki_catalog))) as client:
+        def search(**options):
+            response = client.get("/api/cnki/papers", params=options)
+            assert response.status_code == 200, response.text
+            return response.json()
+        def ids(**options):
+            return [item["paper_id"] for item in search(**options)["items"]]
+        assert ids(sort="cited") == ["1", "2", "3"]
+        assert ids(sort="downloads") == ["2", "1", "3"]
+        assert ids(sort="cited", cnki_flag="highly_cited,hot") == ["2", "3"]
+        assert ids(cnki_flag="excellent") == ["1"]
+        assert ids(cnki_flag="online_first") == ["1"]
+        assert ids(fund_filter="any", sort="cited") == ["1", "2"]
+        assert ids(fund_filter="nsfc", special_topic="信息科技") == ["1"]
+        assert ids(fund_filter="national", special_topic="射频") == ["1"]
+        assert ids(fund_filter="provincial", special_topic="微电子") == ["2"]
+        assert ids(fund_filter="市科技") == ["2"]
+        assert ids(fund_filter="' OR 1=1 --") == []
+        cursor = search(limit=1, sort="cited")["next_cursor"]
+        assert ids(cursor=cursor, limit=1, sort="cited") == ["2"]
+        for invalid in (
+            {"cnki_flag": "cmfd"}, {"cnki_flag": "hot,hot,hot,hot,hot"}, {"fund_filter": "x" * 81},
+            {"special_topic": "y" * 81}, {"cursor": cursor, "sort": "cited", "fund_filter": "any"},
+            {"cursor": cursor, "sort": "cited", "special_topic": "射频"},
+            {"cursor": cursor, "sort": "cited", "cnki_flag": "hot"},
+        ):
+            assert client.get("/api/cnki/papers", params=invalid).status_code == 422
+        stats = client.get("/api/cnki/overview").json()
+        assert stats["flag_counts"] == {"excellent": 1, "highly_cited": 1, "hot": 1, "online_first": 1, "cmfd_total": 1}
+        assert stats["fund_counts"] == {"any": 2, "national": 1, "nsfc": 1, "provincial": 1}
+        assert stats["special_topics"] == [{"name": "微电子学", "count": 2}, {"name": "半导体技术", "count": 1}]
+        doc = client.get("/api/cnki/papers/1").json()["paper"]
+        assert (doc["quote_count"], doc["download_count"], doc["pcsi"]) == (42, 100, 1.6)
+        assert (doc["publish_date"], doc["defense_date"], doc["file_size_kb"]) == ("2024-06-15", "2024-05", 1850)
+        assert doc["funds"][0]["grant_no"] == "62174056" and doc["page_count"] == 142
+        assert doc["advisor_ranks"] == [{"name": "王立新", "role": "primary"}]
+        master = client.get("/api/cnki/papers/2").json()["paper"]
+        assert master["source_database_label"] == "中国优秀硕士学位论文全文数据库"
+        assert master["native_flags"] == ["highly_cited"]
+    assert index_file.read_bytes() == snapshot

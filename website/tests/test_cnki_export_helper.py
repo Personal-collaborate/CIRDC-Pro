@@ -182,7 +182,8 @@ def test_cdp_defaults_to_loopback_and_output_names_use_verified_ranges():
     with pytest.raises(ValueError, match='--allow-remote-cdp'):
         helper._validate_cdp('http://example.invalid:9222', False)
     helper._validate_cdp('http://example.invalid:9222', True)
-    assert helper._batch_filename(SHARD, '1-35', '35', 'download.txt') == 'CDFD_TN43_2025_1-35_of_35.txt'
+    for suffix in ('txt', 'xls', 'xlsx'):
+        assert helper._batch_filename(SHARD, '1-35', '35', 'download.' + suffix) == 'CDFD_TN43_2025_1-35_of_35.' + suffix
     with pytest.raises(ValueError):
         helper._batch_filename(SHARD, '1-500', '35', 'download.txt')
     with pytest.raises(ValueError):
