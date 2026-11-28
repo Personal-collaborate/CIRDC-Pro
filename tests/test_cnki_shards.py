@@ -1,11 +1,12 @@
 """Shard coverage, identity, quality and reverse-writeback acceptance cases."""
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import pytest
 
-from cirdc.cnki import index, model, pipeline, quality, shards
+from cirdc.cnki import index, model, pipeline, quality, schema, shards
 from cirdc.cnki.store import LocalStore
 
 SHARD = 'CDFD/CLC/TN4/2026'
@@ -137,6 +138,59 @@ def test_seed_preset_ic_core_552_shards_and_idempotency(config, tmp_path):
     assert manifests['CMFD/CLC/TN79/2015']['coverage_status'] == 'pending'
     assert manifests['CMFD/CLC/TN79/2015']['expected_total'] is None
     assert pipeline.seed_shards_local(config)['skipped'] == 552
+
+
+def test_ic_me28_cas_unit_scopes():
+    codes = shards.IC_ME28_CAS_UNIT_SCOPES
+    assert len(codes) == len(set(codes)) == 42
+    assert (codes[0], codes[28], codes[-1]) == ('gqhau', 'gwdzs', 'ghtdy')
+    assert {'gshju', 'gdzxs', 'gktyj'} <= set(codes)
+    assert all(re.fullmatch(r'[a-z0-9._-]{1,64}', code) for code in codes)
+
+
+def test_seed_preset_ic_me28_cas_1008_shards_and_idempotency(config):
+    preset = 'ic-units-me28-cas'
+    expected = {f'{db}/UNIT/{code}/{year}' for db in ('CDFD', 'CMFD')
+                for code in shards.IC_ME28_CAS_UNIT_SCOPES for year in range(2015, 2027)}
+    seeded = shards.seed_preset(config, preset)
+    assert seeded == {'preset': preset, 'planned_total': 1008, 'created': 1008, 'existing': 0,
+                      'status_counts': {'pending': 1008}}
+    before = shards.status(config)
+    assert before['shards'].keys() == expected
+    assert all(row['status'] == 'pending' and row['expected_total'] is None
+               for row in before['shards'].values())
+    assert shards.seed_preset(config, preset) == {**seeded, 'created': 0, 'existing': 1008}
+    assert shards.status(config) == before
+
+
+def test_seed_ic_presets_coexist_in_local_manifests(config):
+    core = pipeline.seed_shards_local(config, 'ic-core')
+    assert core['created'] == core['synced'] == 552
+    core_manifests = {row['shard_id']: row for row in local_rows(config, 'manifests')}
+
+    units = pipeline.seed_shards_local(config, 'ic-units-me28-cas')
+    assert units['created'] == units['synced'] == 1008
+    assert units['status'] == 'complete' and units['skipped'] == 552
+    manifests = {row['shard_id']: row for row in local_rows(config, 'manifests')}
+    assert len(manifests) == 1560
+    assert {key: manifests[key] for key in core_manifests} == core_manifests
+    assert all(shards.shard_key(key)['scope_type'] == 'UNIT' for key in manifests.keys() - core_manifests.keys())
+    assert all(row['coverage_status'] == 'pending' for row in manifests.values())
+
+
+def test_mysql_schema_version_remains_one():
+    assert schema.VERSION == 1
+
+
+@pytest.mark.parametrize('unit_code', ['gqhau', 'GQHAU'])
+def test_route_export_precise_unit_scope(config, tmp_path, unit_code):
+    shard_id = 'CDFD/UNIT/gqhau/2026'
+    shards.plan(config, shard_id)
+    source = export_file(tmp_path, [record()], f'CDFD_UNIT_{unit_code}_2026_0001-0001_of_0001.jsonl')
+    routed = shards.route_export(config, source)
+    assert (routed['mode'], routed['shards'], routed['records']) == ('precise_batch', [shard_id], 1)
+    assert routed['coverage']['status'] == 'complete'
+    assert set(shards.status(config)['shards']) == {shard_id}
 
 
 def test_route_export_precise_and_auto_modes(config, tmp_path):

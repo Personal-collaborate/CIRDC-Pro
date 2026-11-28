@@ -9,9 +9,23 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .ic_taxonomy import INSTITUTION_TIERS, _INSTITUTIONS, _INSTITUTES
 from .importers import iter_records
 from .layout import metadata_root
 from .model import aliases, compatible_identity, encode, merge_document, normalize, split_list
+
+
+def _ic_me28_cas_unit_scopes():
+    codes_by_institution = {name: codes for name, codes, _ in _INSTITUTIONS + _INSTITUTES}
+    institutions = INSTITUTION_TIERS['me_28'] + INSTITUTION_TIERS['cas_ic']
+    scopes = tuple(dict.fromkeys(
+        code.lower() for name in institutions for code in codes_by_institution[name].split()
+    ))
+    for code in scopes:
+        if not re.fullmatch(r'[a-z0-9._-]{1,64}', code):
+            raise ValueError(f'invalid CNKI unit code: {code!r}')
+    return scopes
+
 
 DB_CODES = ('CDFD', 'CMFD', 'CDMD', 'CJFD', 'CPFD')
 SCOPE_TYPES = ('CLC', 'UNIT', 'TOPIC', 'ADHOC')
@@ -21,9 +35,16 @@ IC_CORE_CLC_SCOPES = {
     'TN7': ('TN70', 'TN71', 'TN72', 'TN73', 'TN74', 'TN75', 'TN76', 'TN77', 'TN78', 'TN79'),
 }
 IC_CORE_SCOPES = IC_CORE_CLC_SCOPES['TN4'] + IC_CORE_CLC_SCOPES['TN3'] + IC_CORE_CLC_SCOPES['TN7']
+IC_ME28_CAS_UNIT_SCOPES = _ic_me28_cas_unit_scopes()
 PRESETS = {
     'ic-core': {'db_codes': ('CDFD', 'CMFD'), 'scope_type': 'CLC',
                 'scope_keys': IC_CORE_SCOPES, 'years': tuple(range(2015, 2027))},
+    'ic-units-me28-cas': {
+        'db_codes': ('CDFD', 'CMFD'),
+        'scope_type': 'UNIT',
+        'scope_keys': IC_ME28_CAS_UNIT_SCOPES,
+        'years': tuple(range(2015, 2027)),
+    },
 }
 _IC_CORE_PREFIXES = tuple(sorted(IC_CORE_SCOPES, key=len, reverse=True))
 PRECISE_BATCH_RE = re.compile(
@@ -426,7 +447,11 @@ def route_export(config, source, *, fmt='auto', allow_short_batch=False, short_r
     match = PRECISE_BATCH_RE.match(source.name)
     if match:
         scope_type = (match['stype'] or 'CLC').upper()
-        scope_key = match['skey'].upper() if scope_type == 'CLC' else match['skey']
+        scope_key = match['skey']
+        if scope_type == 'CLC':
+            scope_key = scope_key.upper()
+        elif scope_type == 'UNIT':
+            scope_key = scope_key.lower()
         shard_id = f'{match["db"].upper()}/{scope_type}/{scope_key}/{match["year"]}'
         snapshot, batch = stage_batch(config, source, shard_id, (int(match['start']), int(match['end'])),
                                       expected_total=int(match['total']), fmt=fmt, return_batch=True,
