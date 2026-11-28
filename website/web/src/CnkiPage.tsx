@@ -2,6 +2,7 @@ import {lazy,Suspense,useCallback,useEffect,useMemo,useRef,useState} from 'react
 import {api} from './api';
 import CnkiNativeBadges from './CnkiNativeBadges';
 import CnkiMetadataTable from './CnkiMetadataTable';
+import CnkiTrackBadges from './CnkiTrackBadges';
 import {cnkiCitationRecord,cnkiAdvisorHref,cnkiDocumentResponse,type CnkiThesis} from './cnkiCitations';
 import {t,useLanguage} from './i18n';
 import ScientificTitle from './ScientificTitle';
@@ -258,6 +259,7 @@ function CnkiDetail(){
      {advisors.length>0&&<span className="muted"> · {t('导师')}：{advisors.map((name,index)=><span key={name}>{index>0?'、':''}{advisorLinks.get(name)}</span>)}</span>}
     </p>
     <CnkiNativeBadges paper={paper} variant="detail"/>
+    <CnkiTrackBadges tiers={paper.institution_tiers} tracks={paper.ic_tracks}/>
     <div className="detail-record-toolbar"><div className="detail-record-actions">
      <button type="button" className="detail-citation-trigger" aria-label={t('获取引用格式：')+paper.title} onClick={()=>setCitationOpen(true)}><Icon name="quote"/>{t('引用')}</button>
      <FavoriteButton target={{source:'cnki',paperId:String(paper.paper_id)}} title={paper.title} detail/>

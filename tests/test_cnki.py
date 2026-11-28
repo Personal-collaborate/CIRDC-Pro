@@ -218,3 +218,106 @@ AB 三维集成电路垂直堆叠热管理研究。
     assert norm['cnki_id'] == 'CDFD:d.cnki.ghnsu.2026.000131'
     assert norm['doi'] == '10.27154/d.cnki.ghnsu.2026.000131'
     assert norm['cnki_url'] == 'https://link.cnki.net/doi/10.27154/d.cnki.ghnsu.2026.000131'
+
+
+def test_institution_taxonomy_canonical_keys_and_overlapping_tiers():
+    from cirdc.cnki.ic_taxonomy import INSTITUTION_TIERS, classify_institution, normalize_institution_key
+
+    assert {key: len(set(names)) for key, names in INSTITUTION_TIERS.items()} == {
+        'me_9': 9, 'me_28': 28, 'cas_ic': 25, 'ic_phd': 51, 'proj_985': 39, 'proj_211': 112,
+    }
+    assert set(INSTITUTION_TIERS['me_9']) < set(INSTITUTION_TIERS['me_28']) < set(INSTITUTION_TIERS['ic_phd'])
+    assert set(INSTITUTION_TIERS['proj_985']) < set(INSTITUTION_TIERS['proj_211'])
+    for key, names in INSTITUTION_TIERS.items():
+        assert all(key in classify_institution(name)['tiers'] for name in names)
+    for name, canonical in (
+        ('南京工学院', 'gdnau'),
+        ('成都电讯工程学院', 'gdzku'),
+        ('西北电讯工程学院', 'gxadu'),
+        ('哈尔滨工业大学（深圳）', 'ghgdu'),
+        ('山东大学(威海)', 'gshdu'),
+        ('华北电力大学 （ 保定 ）', 'ghbbu'),
+        ('中国地质大学(武汉)', '中国地质大学'),
+        ('中国矿业大学(北京)', '中国矿业大学'),
+        ('中国石油大学（华东）', '中国石油大学'),
+        ('中国人民解放军国防科技大学', 'ggfku'),
+        ('中国电科 55 所', '中国电子科技集团公司第五十五研究所'),
+    ):
+        assert normalize_institution_key(name) == canonical
+    assert normalize_institution_key(None, 'ＧＫＴＹＪ') == 'gdzxs'
+    assert classify_institution('中国科学院大学 （ 微电子研究所 ）') == {
+        'inst_key': 'gkxgs', 'tiers': ['me_9', 'me_28', 'cas_ic', 'ic_phd'],
+    }
+    assert classify_institution('中国科学技术大学中国科学院某某研究院')['tiers'] == [
+        'me_9', 'me_28', 'cas_ic', 'ic_phd', 'proj_985', 'proj_211',
+    ]
+    assert classify_institution('东南大学')['tiers'] == ['me_9', 'me_28', 'ic_phd', 'proj_985', 'proj_211']
+    assert classify_institution(None)['tiers'] == []
+
+
+def test_ic_taxonomy_tracks_weights_boundaries_and_exclusions():
+    from cirdc.cnki.ic_taxonomy import classify_ic_tracks
+
+    assert classify_ic_tracks({'title': '三维集成电路热硅通孔的分布研究及热优化管理'})[0]['key'] == 'packaging_mems'
+    assert {r['key'] for r in classify_ic_tracks({'title': '碳纳米管基毫米波器件的单片集成电路研究'})} == {
+        'devices_process', 'rf_mmwave',
+    }
+    assert classify_ic_tracks({'title': '高性能CMOS混频器设计技术研究'})[0]['key'] == 'rf_mmwave'
+    for title, key in (
+        ('FinFET', 'devices_process'), ('SAR ADC', 'analog_power'), ('功率放大器 PA', 'rf_mmwave'),
+        ('RISC-V', 'digital_arch'), ('3D DRAM', 'memory'), ('布局布线', 'eda_test'), ('硅基环路热管', 'packaging_mems'),
+    ):
+        assert classify_ic_tracks({'title': title})[0]['key'] == key
+    assert classify_ic_tracks({'title': 'paper capacitance soil state gate sync CMOS 芯片 集成电路',
+                               'major': '电子科学与技术', 'clc_codes': ['TN4']}) == []
+    assert classify_ic_tracks({'title': 'FinFET ADC', 'keywords_en': ['ADC', 'ADC', 'SRAM'],
+                               'abstract': 'ADC'}) == [
+        {'key': 'analog_power', 'is_primary': True, 'score': 8},
+        {'key': 'devices_process', 'is_primary': False, 'score': 4},
+    ]
+    assert classify_ic_tracks({'clc_codes': ['TN302', 'TN399'], 'abstract': '光刻'}) == [
+        {'key': 'devices_process', 'is_primary': True, 'score': 5},
+    ]
+    for title in ('企业突破性技术创新与演化博弈', '超薄离心风扇', '液滴相变', '集成芯片的肿瘤模型', '钙钛矿太阳能电池'):
+        assert classify_ic_tracks({'title': title, 'abstract': '薄膜沉积 离子注入 光刻'}) == []
+    assert classify_ic_tracks({'title': '液滴相变在芯片热管理中的应用'})[0]['key'] == 'packaging_mems'
+
+
+def test_index_backfills_taxonomy_and_refreshes_updates_and_deletes(tmp_path):
+    from contextlib import closing
+
+    path = tmp_path / 'taxonomy.sqlite'
+    doc = {'cnki_id': 'CDFD:fixture1.nh', 'title': 'CMOS混频器', 'institution': '东南大学',
+           'dedup_fingerprint': 'fixture', 'abstract_state': 'pending', 'keywords_state': 'pending',
+           'quote_count': 42, 'fund': 'NSFC 62174056', 'special_topic': '半导体技术'}
+    with closing(index.open_index(path)) as db:
+        index.bind_index(db, 'taxonomy-test')
+        with db:
+            index._upsert_index_row(db, 1, doc, 'a')
+            index._upsert_index_row(db, 2, dict(doc, cnki_id='CDFD:fixture2.nh'), 'b', deleted=True)
+        assert db.execute('SELECT track_key,is_primary FROM paper_ic_tracks').fetchall() == [('rf_mmwave', 1)]
+        assert db.execute('SELECT COUNT(*) FROM paper_institution_tiers WHERE paper_id=1').fetchone() == (5,)
+        db.execute('DROP INDEX docs_quote_count')
+        db.execute('ALTER TABLE documents DROP COLUMN quote_count')
+        for table in ('paper_institution_tiers', 'paper_ic_tracks'):
+            db.execute('DROP TABLE ' + table)
+    with closing(index.open_index(path, readonly=True)) as db:
+        assert db.execute("SELECT name FROM sqlite_master WHERE name='paper_ic_tracks'").fetchone() is None
+    for empty_tables in (True, False):
+        with closing(index.open_index(path, database_id='taxonomy-test')) as db:
+            assert db.execute('SELECT paper_id,track_key FROM paper_ic_tracks').fetchall() == [(1, 'rf_mmwave')]
+            assert db.execute('SELECT DISTINCT paper_id,inst_key FROM paper_institution_tiers').fetchall() == [(1, 'gdnau')]
+            assert db.execute('SELECT quote_count FROM documents WHERE id=1').fetchone() == (42,)
+            assert db.execute("SELECT rowid FROM metadata_fts WHERE metadata_fts MATCH 'nsfc'").fetchall() == [(1,)]
+            if empty_tables:
+                with db:
+                    db.execute('DELETE FROM paper_institution_tiers')
+                    db.execute('DELETE FROM paper_ic_tracks')
+    with closing(index.open_index(path)) as db, db:
+        changed = dict(doc, institution='中国电科55所', title='SRAM存储器')
+        index._upsert_index_row(db, 1, changed, 'b')
+        assert db.execute('SELECT tier_key FROM paper_institution_tiers').fetchall() == [('cas_ic',)]
+        assert db.execute('SELECT track_key FROM paper_ic_tracks').fetchall() == [('memory',)]
+        index._upsert_index_row(db, 1, changed, 'c', deleted=True)
+        assert not db.execute('SELECT 1 FROM paper_institution_tiers').fetchall()
+        assert not db.execute('SELECT 1 FROM paper_ic_tracks').fetchall()

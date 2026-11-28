@@ -333,8 +333,9 @@ def search_body(catalog, query, *, limit, offset, signature, sort, view, top, te
         return result
 
     with _snapshot_uri(fulltext_path(catalog.config)) as uri, closing(catalog.index_connection()) as db:
+        indexed = catalog._taxonomy_filter_state(db, filters)
         columns = {row["name"] for row in db.execute("PRAGMA table_info(documents)")}
-        where, values = catalog._search_filters(columns, **filters)
+        where, values = catalog._search_filters(columns, **filters, indexed=indexed)
         metric = _native_column(columns, METRIC_SORTS[sort]) if sort in METRIC_SORTS else "NULL"
         db.execute("ATTACH DATABASE ? AS ft", (uri,))
         # FTS5 rank must be read per hit. SQLite disallows MIN(bm25(...)) in grouped queries.
@@ -372,10 +373,13 @@ def search_body(catalog, query, *, limit, offset, signature, sort, view, top, te
                 return (metric is None, -(metric or 0), *year_order)
             return year_order
         limit = top if view == "top" else limit
-        for position, paper in enumerate(sorted(papers.values(), key=order)[offset:offset + limit], offset + 1):
+        page = sorted(papers.values(), key=order)[offset:offset + limit]
+        tracks = catalog._indexed_tracks(lambda sql, args: db.execute(sql, args).fetchall(),
+                                         [paper["id"] for paper in page]) if indexed else {}
+        for position, paper in enumerate(page, offset + 1):
             pid = paper["id"]
             row = db.execute("SELECT document FROM main.documents WHERE id=?", (pid,)).fetchone()
-            item = catalog._format_detail(pid, _data(row["document"]))
+            item = catalog._format_detail(pid, _data(row["document"]), tracks.get(pid))
             item.update(number=str(pid), year=item["degree_year"], match_count=paper["count"], passage_total=paper["count"],
                         passages=[hit for _, hit in paper["hits"]])
             if view == "top":

@@ -24,7 +24,7 @@ IEEE_FILTER_KEYS = ('venue', 'venue_any', 'venue_tags', 'kind', 'publication', '
                     'author_unidentified', 'abstract_state', 'keywords_state')
 CNKI_FIELDS = {'all', 'title', 'authors', 'abstract', 'keywords', 'body', 'advisor', 'institution', 'major', 'clc'}
 CNKI_FILTER_KEYS = ('degree', 'institution', 'advisor', 'major', 'clc', 'has_fulltext',
-                    'cnki_flag', 'fund_filter', 'special_topic')
+                    'cnki_flag', 'fund_filter', 'special_topic', 'inst_tiers', 'inst_any', 'ic_tracks')
 RRF_K = 60
 
 

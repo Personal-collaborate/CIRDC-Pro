@@ -170,3 +170,20 @@ def test_mixed_native_sort_uses_year_for_non_cnki_sources(cnki_catalog, sort, ex
     rest = unified_search({'sort': sort, 'cursor': cursor, 'cnki_flag': 'excellent,highly_cited'},
                           ieee_search=ieee, arxiv_catalog=arxiv, cnki_catalog=cnki_catalog)
     assert len(rest['items']) == 7 and all(item['source'] != 'cnki' for item in rest['items'])
+
+
+def test_unified_cnki_taxonomy_filters_and_cursor(cnki_catalog):
+    calls, arxiv = [], FakeArxivCatalog([])
+    ieee = make_fake_ieee(SAMPLE_IEEE, calls=calls)
+    options = {'inst_tiers': 'me_9,cas_ic', 'inst_any': 'gqhau,上海交通大学', 'ic_tracks': 'rf_mmwave,analog_power'}
+    result = unified_search(options, ieee_search=ieee, arxiv_catalog=arxiv, cnki_catalog=cnki_catalog)
+    assert result['sources']['cnki']['total'] == 2
+    assert {row['paper_id'] for row in result['items'] if row['source'] == 'cnki'} == {'1', '2'}
+    assert not options.keys() & calls[-1].keys()
+    assert not options.keys() & arxiv.calls[-1].keys()
+    first = unified_search({**options, 'sources': 'cnki', 'limit': '1'},
+                           ieee_search=ieee, arxiv_catalog=arxiv, cnki_catalog=cnki_catalog)
+    assert first['next_cursor']
+    second = unified_search({**options, 'sources': 'cnki', 'limit': '1', 'cursor': first['next_cursor']},
+                            ieee_search=ieee, arxiv_catalog=arxiv, cnki_catalog=cnki_catalog)
+    assert first['items'][0]['paper_id'] != second['items'][0]['paper_id']

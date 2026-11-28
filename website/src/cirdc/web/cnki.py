@@ -17,6 +17,8 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from .cnki_taxonomy import VALID_IC_TRACKS, VALID_INST_TIERS, classify_ic_tracks, classify_institution, normalize_institution_key
+
 CNKI_HOSTS = {
     "kns.cnki.net",
     "link.cnki.net",
@@ -295,6 +297,38 @@ def _data(value):
         raise RuntimeError("invalid_cnki_record") from exc
 
 
+def _parse_csv_keys(raw, *, allowed=None, max_items=32, max_len=120):
+    if not raw:
+        return ()
+    if len(raw) > max_items * (max_len + 1):
+        raise ValueError("invalid_taxonomy_filter")
+    parts = raw.split(",")
+    keys = tuple(part.strip() for part in parts)
+    if len(keys) > max_items or any(
+        not key or len(key) > max_len or any(ord(char) < 32 for char in key)
+        or allowed is not None and key not in allowed for key in keys
+    ):
+        raise ValueError("invalid_taxonomy_filter")
+    return tuple(sorted(set(keys)))
+
+
+def _taxonomy_indexed(query):
+    tables = query("SELECT name FROM sqlite_master WHERE type='table' "
+                   "AND name IN ('paper_institution_tiers','paper_ic_tracks')")
+    return len(tables) == 2 and bool(query("""
+        SELECT EXISTS(SELECT 1 FROM paper_institution_tiers)
+            OR EXISTS(SELECT 1 FROM paper_ic_tracks) AS populated
+    """)[0]["populated"])
+
+
+def _csv_placeholders(keys):
+    return ",".join("?" for _ in keys)
+
+
+def _track_badges(tracks):
+    return [{"key": track["key"], "is_primary": bool(track["is_primary"])} for track in tracks]
+
+
 class Catalog:
     def __init__(self, profile, *, resources=None):
         from .cnki_resources import LocalBundleProvider
@@ -369,7 +403,19 @@ class Catalog:
     def table(self):
         return "documents" if self.local_preview else "papers"
 
-    def _format_detail(self, row_id, doc):
+    @staticmethod
+    def _indexed_tracks(query, ids):
+        tracks = {row_id: [] for row_id in ids}
+        if tracks:
+            for row in query(
+                "SELECT paper_id, track_key AS key, is_primary FROM paper_ic_tracks "
+                f"WHERE paper_id IN ({_csv_placeholders(tracks)}) ORDER BY paper_id,is_primary DESC,track_key",
+                tuple(tracks),
+            ):
+                tracks[row["paper_id"]].append(row)
+        return tracks
+
+    def _format_detail(self, row_id, doc, tracks=None):
         item = {k: doc.get(k) for k in (
             "cnki_id", "title_en", "degree_year", "abstract_en", "doi", "cnki_url", "fund", "pages",
             "metadata_source", "unit_code", "issue_code", "kns_filename",
@@ -395,6 +441,9 @@ class Catalog:
         elif item["db_code"] == "CMFD" or item["degree"] == "master":
             label = "中国优秀硕士学位论文全文数据库"
         item["source_database_label"] = doc.get("source_database_label") or label
+        classification = classify_institution(doc.get("institution"), doc.get("unit_code"))
+        item.update(institution_key=classification["inst_key"], institution_tiers=classification["tiers"],
+                    ic_tracks=_track_badges(classify_ic_tracks(doc) if tracks is None else tracks))
         resource = self.resources.summary(item)
         fulltext_ready = resource["state"] == "ready"
         item.update(has_document=resource["reading_ready"], has_fulltext=fulltext_ready, fulltext_ready=fulltext_ready,
@@ -450,7 +499,7 @@ class Catalog:
                            ",".join(counts_by_filter) + " FROM documents d WHERE deleted=0")[0]
             institutions = query(f"SELECT institution AS name,{unit} AS unit_code,COUNT(*) AS count FROM documents d "
                                  "WHERE deleted=0 AND institution IS NOT NULL AND institution<>'' "
-                                 f"GROUP BY institution,{unit} ORDER BY count DESC,institution,unit_code LIMIT 30")
+                                 f"GROUP BY institution,{unit} ORDER BY count DESC,institution,unit_code LIMIT 100")
             majors = query("SELECT major AS name,COUNT(*) AS count FROM documents WHERE deleted=0 "
                            "AND major IS NOT NULL AND major<>'' GROUP BY major ORDER BY count DESC,major LIMIT 30")
             topic = _native_column(columns, "special_topic")
@@ -459,6 +508,31 @@ class Catalog:
                            f"GROUP BY {topic} ORDER BY count DESC,name LIMIT 30")
             fulltext = query("SELECT COUNT(*) AS n FROM documents WHERE deleted=0 AND cnki_id IN (" +
                              ",".join("?" for _ in ready) + ")", ready)[0]["n"] if ready else 0
+            tier_counts = dict.fromkeys(VALID_INST_TIERS, 0)
+            track_counts = dict.fromkeys(VALID_IC_TRACKS, 0)
+            if _taxonomy_indexed(query):
+                for table, column, counts_by_key in (
+                    ("paper_institution_tiers", "tier_key", tier_counts),
+                    ("paper_ic_tracks", "track_key", track_counts),
+                ):
+                    for row in query(f"SELECT {column} AS key,COUNT(DISTINCT t.paper_id) AS n "
+                                     f"FROM {table} t JOIN documents d ON d.id=t.paper_id AND d.deleted=0 "
+                                     f"GROUP BY {column}"):
+                        if row["key"] in counts_by_key:
+                            counts_by_key[row["key"]] = row["n"]
+            elif counts["total"]:
+                for row in query(f"SELECT institution,{unit} AS unit_code,document FROM documents d WHERE deleted=0"):
+                    doc = _data(row["document"])
+                    for tier in classify_institution(doc.get("institution") or row["institution"],
+                                                     doc.get("unit_code") or row["unit_code"])["tiers"]:
+                        tier_counts[tier] += 1
+                    for track in classify_ic_tracks(doc):
+                        track_counts[track["key"]] += 1
+        tier_institutions = {key: [] for key in VALID_INST_TIERS}
+        for institution in institutions:
+            institution.update(classify_institution(institution["name"], institution["unit_code"]))
+            for tier in institution["tiers"]:
+                tier_institutions[tier].append(institution)
         total_papers = int(counts["total"] or 0)
         fulltext_count = int(fulltext or 0)
         return {"scope": "metadata", "indexed": total_papers, "papers_total": total_papers,
@@ -468,7 +542,8 @@ class Catalog:
                                "max": counts["max_year"] or datetime.now(timezone.utc).year},
                 "institutions": institutions, "majors": majors,
                 "flag_counts": {key: counts[f"flag_{key}"] for key in flags},
-                "fund_counts": {key: counts[f"fund_{key}"] for key in funds}, "special_topics": topics}
+                "fund_counts": {key: counts[f"fund_{key}"] for key in funds}, "special_topics": topics,
+                "tier_counts": tier_counts, "track_counts": track_counts, "tier_institutions": tier_institutions}
 
     def advisors(self, *, institution="", q="", degree="", limit=30):
         if len(institution) > 120 or len(q) > 120 or degree not in ("", "master", "doctoral") or not 1 <= limit <= 100:
@@ -578,7 +653,7 @@ class Catalog:
                 "cnki_citing": list(citing.values()), "ieee_citing": ieee}
 
     def _search_filters(self, columns, *, degree, institution, major, clc, advisor, low, high, has_fulltext,
-                        cnki_flag, fund_filter, special_topic):
+                        cnki_flag, fund_filter, special_topic, inst_tiers="", inst_any="", ic_tracks="", indexed=True):
         where, values = ["d.deleted=0"], []
         if degree:
             where.append("d.degree=?")
@@ -612,7 +687,42 @@ class Catalog:
                 f"COALESCE({_native_column(columns, name)},'')" for name in ("special_topic", "sub_topic", "album"))
             where.append(f"instr(lower({topic_fields}),lower(?))>0")
             values.append(special_topic)
+        unit = _native_column(columns, "unit_code")
+        for keys, table, column, fallback in (
+            (_parse_csv_keys(inst_tiers, allowed=VALID_INST_TIERS), "paper_institution_tiers", "tier_key",
+             f"cnki_tiers(d.institution,{unit})"),
+            (_parse_csv_keys(ic_tracks, allowed=VALID_IC_TRACKS), "paper_ic_tracks", "track_key",
+             "cnki_tracks(d.document)"),
+        ):
+            if keys:
+                clause = f"{column} IN ({_csv_placeholders(keys)})" if indexed else f"value IN ({_csv_placeholders(keys)})"
+                subquery = f"{table} WHERE paper_id=d.id AND " if indexed else f"json_each({fallback}) WHERE "
+                where.append(f"EXISTS (SELECT 1 FROM {subquery}{clause})")
+                values.extend(keys)
+        schools = _parse_csv_keys(inst_any)
+        if schools:
+            keys = tuple(sorted({normalize_institution_key(school, school) for school in schools}))
+            raw_matches = _csv_placeholders(schools)
+            key_matches = _csv_placeholders(keys)
+            normalized = (f"EXISTS (SELECT 1 FROM paper_institution_tiers WHERE paper_id=d.id AND inst_key IN ({key_matches}))"
+                          if indexed else f"cnki_institution_key(d.institution,{unit}) IN ({key_matches})")
+            where.append(f"(lower(d.institution) IN ({raw_matches}) OR lower(COALESCE({unit},'')) "
+                         f"IN ({raw_matches}) OR {normalized})")
+            values.extend((*map(str.lower, schools), *map(str.lower, schools), *keys))
         return where, values
+
+    def _taxonomy_filter_state(self, db, filters):
+        indexed = _taxonomy_indexed(lambda sql: db.execute(sql).fetchall())
+        if not indexed and any(filters.get(key) for key in ("inst_tiers", "inst_any", "ic_tracks")):
+            # Older snapshots remain readable during rollout. Indexed snapshots use SQL only for filtering.
+            db.create_function("cnki_tiers", 2,
+                               lambda name, code: json.dumps(classify_institution(name, code)["tiers"]),
+                               deterministic=True)
+            db.create_function("cnki_tracks", 1,
+                               lambda doc: json.dumps([track["key"] for track in classify_ic_tracks(_data(doc))]),
+                               deterministic=True)
+            db.create_function("cnki_institution_key", 2, normalize_institution_key, deterministic=True)
+        return indexed
 
     def passages(self, paper_id, *, q="", terms="expand", offset=0, limit=50):
         from .cnki_fulltext import paper_passages
@@ -625,7 +735,7 @@ class Catalog:
 
     def search(self, query, limit=20, cursor=None, *, field="all", sort="relevance", view="", k="20", terms="expand",
                degree="", institution="", major="", clc="", year_from="", year_to="", totals="", advisor="", has_fulltext="",
-               cnki_flag="", fund_filter="", special_topic=""):
+               cnki_flag="", fund_filter="", special_topic="", inst_tiers="", inst_any="", ic_tracks=""):
         if (not 1 <= limit <= 100 or field not in SEARCH_FIELDS or sort not in ("relevance", "year", *METRIC_SORTS) or
                 view not in ("", "top") or terms not in ("", "expand", "exact") or degree not in ("", "doctoral", "master") or
                 totals not in ("", "only", "defer") or has_fulltext not in ("", "0", "1")):
@@ -650,6 +760,14 @@ class Catalog:
             limit, sort = top, "relevance"
         signature = hashlib.sha256(json.dumps([query, field, sort, view, top, terms, degree, institution, major, clc,
                                                low, high, advisor, has_fulltext, cnki_flag, fund_filter, special_topic]).encode()).hexdigest()
+        taxonomy = {
+            key: ",".join(_parse_csv_keys(raw, allowed=allowed)) for key, raw, allowed in (
+                ("inst_tiers", inst_tiers, VALID_INST_TIERS), ("inst_any", inst_any, None),
+                ("ic_tracks", ic_tracks, VALID_IC_TRACKS),
+            )
+        }
+        if any(taxonomy.values()):
+            signature = hashlib.sha256((signature + json.dumps(taxonomy, sort_keys=True)).encode()).hexdigest()
         offset = 0
         if cursor:
             try:
@@ -663,7 +781,7 @@ class Catalog:
         filters = {
             "degree": degree, "institution": institution, "major": major, "clc": clc, "advisor": advisor,
             "low": low, "high": high, "has_fulltext": has_fulltext, "cnki_flag": flag_keys,
-            "fund_filter": fund_filter, "special_topic": special_topic,
+            "fund_filter": fund_filter, "special_topic": special_topic, **taxonomy,
         }
         if field == "body":
             from .cnki_fulltext import search_body
@@ -683,9 +801,14 @@ class Catalog:
         explanation = {"terms": term_mode, "groups": _describe(groups)}
         if exact_id or exact_filename:
             explanation["number"] = exact_id or exact_filename
-        with self.index_reader() as read:
+        with closing(self.index_connection()) as db:
+            indexed = self._taxonomy_filter_state(db, filters)
+
+            def read(sql, args=()):
+                return db.execute(sql, args).fetchall()
+
             columns = _index_columns(read)
-            where, values = self._search_filters(columns, **filters)
+            where, values = self._search_filters(columns, **filters, indexed=indexed)
             if match_expr:
                 from_sql = "metadata_fts f JOIN documents d ON d.id=f.rowid"
                 where.append("metadata_fts MATCH ?")
@@ -706,9 +829,10 @@ class Catalog:
                     ordering = "bm25(metadata_fts) ASC," + ordering
                 rows = read("SELECT d.id,d.document FROM " + from_sql + clause + " ORDER BY " + ordering + " LIMIT ? OFFSET ?",
                             (*values, limit + 1, offset))
+            tracks = self._indexed_tracks(read, [row["id"] for row in rows[:limit]]) if indexed else {}
         items = []
         for position, row in enumerate(rows[:limit], offset + 1):
-            item = self._format_detail(row["id"], _data(row["document"]))
+            item = self._format_detail(row["id"], _data(row["document"]), tracks.get(row["id"]))
             item["year"] = item["degree_year"]
             if view == "top":
                 item["position"] = position
@@ -859,7 +983,7 @@ def routes(catalog=None, *, resource_provider=None):
             else:
                 options = {key: params[key] for key in ("field", "sort", "view", "k", "terms", "degree", "institution", "major",
                                                         "clc", "year_from", "year_to", "totals", "advisor", "has_fulltext",
-                                                        "cnki_flag", "fund_filter", "special_topic") if key in params}
+                                                        "cnki_flag", "fund_filter", "special_topic", "inst_tiers", "inst_any", "ic_tracks") if key in params}
                 value = await run_in_threadpool(catalog.search, params.get("q", ""), int(params.get("limit", 20)), params.get("cursor"), **options)
             return JSONResponse(value, headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
         except CatalogNotFound as exc:

@@ -59,3 +59,22 @@ button.cnki-badge.is-topic:is(:hover,:focus-visible){border-color:var(--accent,v
 @media (pointer:coarse){
  button.cnki-badge.is-topic{min-block-size:44px}
 }
+
+.cnki-track-filter,.cnki-tier-filter{border-bottom:1px solid var(--theme-border)}
+.cnki-taxonomy-choice{text-align:start}
+.cnki-taxonomy-count{padding:1px 6px;border-radius:999px;background:var(--theme-surface-alt);color:var(--theme-muted);font-variant-numeric:tabular-nums;font-size:11px}
+.cnki-school-search{margin-block:10px 2px}
+.cnki-school-choices{max-block-size:15rem;overflow-y:auto;scrollbar-width:thin;padding:0 4px 4px}
+.cnki-taxonomy-badges{display:flex;flex-wrap:wrap;gap:4px 6px;align-items:center;margin-block:4px}
+.cnki-tier-badge,.cnki-track-badge{display:inline-flex;align-items:center;min-height:24px;padding:2px 8px;border:1px solid var(--theme-border-strong);border-radius:999px;background:var(--theme-surface-alt);color:var(--theme-muted);font-size:12px;line-height:1.35}
+.cnki-track-badge.is-primary,.cnki-taxonomy-badges [aria-pressed=true]{border-color:var(--theme-accent);background:var(--theme-selected);color:var(--theme-accent)}
+.cnki-taxonomy-badges a:hover,.cnki-taxonomy-badges button:hover{border-color:var(--theme-accent);color:var(--theme-accent)}
+.cnki-page .detail-header>.cnki-taxonomy-badges{margin-block:8px 12px}
+#cnki-school-guide-dialog:modal{overscroll-behavior:contain}
+#cnki-school-guide-dialog::backdrop{overflow:hidden;overscroll-behavior:contain}
+#cnki-school-guide-dialog .venue-guide-legend{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr))}
+#cnki-school-guide-dialog .venue-guide-legend>div{align-items:start;flex-direction:column}
+#cnki-school-guide-dialog .venue-guide-legend dd{margin:0}
+#cnki-school-guide-dialog .venue-guide-table th[scope=row]{background:transparent;text-align:start}
+#cnki-school-guide-dialog .cnki-guide-track-table{min-width:0}
+#cnki-school-guide-dialog h4{margin-block-start:12px}

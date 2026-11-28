@@ -9,6 +9,7 @@ from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 from cirdc.web.cnki import Catalog, _tokenize, resolve, routes
+from cirdc.web.cnki_taxonomy import VALID_INST_TIERS, VALID_IC_TRACKS, classify_institution, classify_ic_tracks
 
 
 def _index_text(text):
@@ -126,6 +127,11 @@ def cnki_catalog(tmp_path):
                 db.execute(statement)
         db.execute("ALTER TABLE documents ADD COLUMN unit_code TEXT")
         for i, doc in enumerate(docs, 1):
+            tiers = classify_institution(doc['institution'], doc.get('unit_code'))
+            db.executemany("INSERT INTO paper_institution_tiers VALUES(?,?,?)",
+                           ((i, tiers["inst_key"], tier) for tier in tiers["tiers"]))
+            db.executemany("INSERT INTO paper_ic_tracks VALUES(?,?,?,?)",
+                           ((i, track["key"], track["is_primary"], track["score"]) for track in classify_ic_tracks(doc)))
             advisors = "; ".join(doc["advisors"])
             clc = "; ".join(doc["clc_codes"])
             kw = "; ".join(doc["keywords"] + doc["keywords_en"])
@@ -442,6 +448,21 @@ def test_native_routes_sort_filter_count_and_detail(cnki_catalog, projected):
             {"cursor": cursor, "sort": "cited", "cnki_flag": "hot"},
         ):
             assert client.get("/api/cnki/papers", params=invalid).status_code == 422
+        combined = {
+            "sort": "downloads", "cnki_flag": "excellent,highly_cited", "fund_filter": "any",
+            "special_topic": "微电子学", "inst_tiers": "me_9", "inst_any": "上海交大,清华大学",
+            "ic_tracks": "rf_mmwave,analog_power",
+        }
+        first = search(limit=1, **combined)
+        assert first["items"][0]["paper_id"] == "2"
+        assert ids(limit=1, cursor=first["next_cursor"], **combined) == ["1"]
+        for change in ({"fund_filter": "nsfc"}, {"ic_tracks": "rf_mmwave"}):
+            changed = client.get("/api/cnki/papers", params={**combined, **change, "cursor": first["next_cursor"]})
+            assert changed.status_code == 422
+        selected = search(**{**combined, "fund_filter": "nsfc"})["items"]
+        assert [(row["quote_count"], row["institution_key"]) for row in selected] == [(42, "gshju")]
+        assert selected[0]["ic_tracks"][0] == {"key": "rf_mmwave", "is_primary": True}
+
         stats = client.get("/api/cnki/overview").json()
         assert stats["flag_counts"] == {"excellent": 1, "highly_cited": 1, "hot": 1, "online_first": 1, "cmfd_total": 1}
         assert stats["fund_counts"] == {"any": 2, "national": 1, "nsfc": 1, "provincial": 1}
@@ -455,3 +476,52 @@ def test_native_routes_sort_filter_count_and_detail(cnki_catalog, projected):
         assert master["source_database_label"] == "中国优秀硕士学位论文全文数据库"
         assert master["native_flags"] == ["highly_cited"]
     assert index_file.read_bytes() == snapshot
+
+
+def test_taxonomy_mirror_is_byte_identical():
+    from cirdc.web import cnki_taxonomy
+
+    root = Path(__file__).resolve().parents[2]
+    backend = root / 'src' / 'cirdc' / 'cnki' / 'ic_taxonomy.py'
+    assert Path(cnki_taxonomy.__file__).read_bytes() == backend.read_bytes()
+
+
+@pytest.mark.parametrize('legacy', ['indexed', 'empty', 'missing'])
+def test_cnki_taxonomy_routes_and_legacy_readonly_fallback(cnki_catalog, legacy):
+    index = Path(cnki_catalog.config['index_path'])
+    if legacy != 'indexed':
+        with sqlite3.connect(index) as db:
+            for table in ('paper_institution_tiers', 'paper_ic_tracks'):
+                db.execute(('DROP TABLE ' if legacy == 'missing' else 'DELETE FROM ') + table)
+    before = index.read_bytes()
+    with TestClient(Starlette(routes=routes(cnki_catalog))) as client:
+        overview = client.get('/api/cnki/overview').json()
+        assert set(overview['tier_counts']) == set(VALID_INST_TIERS)
+        assert set(overview['track_counts']) == set(VALID_IC_TRACKS)
+        assert overview['tier_counts']['me_9'] == 3
+        assert overview['track_counts']['analog_power'] == 2
+        assert overview['tier_institutions']['cas_ic'] == []
+        assert {i['inst_key'] for i in overview['tier_institutions']['me_9']} == {'gqhau', 'gfduu', 'gshju'}
+
+        def search(**params):
+            response = client.get('/api/cnki/papers', params=params)
+            assert response.status_code == 200
+            return {item['paper_id'] for item in response.json()['items']}
+
+        assert search(inst_tiers='cas_ic,me_9', inst_any='gqhau,复旦大学', ic_tracks='rf_mmwave,analog_power') == {'2', '3'}
+        assert search(inst_tiers='me_9', inst_any='上海交大,复旦大学', ic_tracks='rf_mmwave') == {'1'}
+        assert search(inst_tiers='me_9', inst_any='Synthetic-Unit', degree='master') == {'2'}
+        assert search(ic_tracks='rf_mmwave', q='低噪声放大器') == {'1'}
+        assert search(inst_tiers='cas_ic', ic_tracks='rf_mmwave') == set()
+        paper = client.get('/api/cnki/papers/1').json()['paper']
+        assert paper['institution_key'] == 'gshju'
+        assert paper['institution_tiers'] == ['me_9', 'me_28', 'ic_phd', 'proj_985', 'proj_211']
+        assert paper['ic_tracks'][0] == {'key': 'rf_mmwave', 'is_primary': True}
+        first = client.get('/api/cnki/papers', params={'limit': 1, 'inst_tiers': 'me_9,cas_ic'}).json()
+        cursor = first['next_cursor']
+        assert cursor and search(cursor=cursor, limit=1, inst_tiers='cas_ic,me_9')
+        for invalid in ({'inst_tiers': 'unknown'}, {'ic_tracks': 'analog_power,'},
+                        {'inst_any': ','.join(str(i) for i in range(33))}, {'inst_any': 'a' * 121},
+                        {'cursor': cursor, 'inst_tiers': 'me_28'}):
+            assert client.get('/api/cnki/papers', params=invalid).status_code == 422
+    assert index.read_bytes() == before

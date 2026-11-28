@@ -110,6 +110,11 @@ def test_search_filter_order_and_parity(library):
         options = {'degree': "doctoral", 'institution': "交通", 'major': "微电子", 'advisor': "王立新", 'clc': "TN432",
                        'year_from': 2024, 'year_to': 2024, 'has_fulltext': "1"}
         assert search(**options)["total"] == 1
+        taxonomy = {"inst_tiers": "cas_ic,me_9", "inst_any": "上海交大,复旦大学", "ic_tracks": "rf_mmwave,analog_power"}
+        filtered = search(**taxonomy)
+        assert filtered["total"] == 1
+        assert filtered["items"][0]["ic_tracks"][0] == {"key": "rf_mmwave", "is_primary": True}
+        assert search(**{**taxonomy, "ic_tracks": "memory"})["total"] == 0
         for key, value in {'degree': "master", 'institution': "清华", 'major': "unmatched", 'advisor': "王", 'clc': "ZZ",
                                'year_from': 2025, 'year_to': 2023, 'has_fulltext': "0"}.items():
             filters = dict(options)
@@ -200,5 +205,9 @@ def test_body_native_filters_and_metric_sort(library):
         return catalog.search("带隙基准", field="body", **options)
     assert [row["paper_id"] for row in search(sort="downloads")["items"]] == ["2", "1"]
     assert [row["paper_id"] for row in search(sort="cited")["items"]] == ["1", "2"]
-    result = search(sort="downloads", cnki_flag="highly_cited,excellent", fund_filter="nsfc", special_topic="射频")
+    options = dict(sort="downloads", cnki_flag="highly_cited,excellent", fund_filter="nsfc",
+                   special_topic="射频", inst_tiers="me_9", inst_any="上海交大", ic_tracks="rf_mmwave")
+    result = search(**options)
     assert result["total"] == 1 and result["items"][0]["paper_id"] == "1"
+    assert result["items"][0]["ic_tracks"][0] == {"key": "rf_mmwave", "is_primary": True}
+    assert search(**{**options, "ic_tracks": "memory"})["total"] == 0

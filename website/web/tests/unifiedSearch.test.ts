@@ -79,3 +79,15 @@ test('CNKI native filters travel together and metric sorts require a single CNKI
  const ieee=requestParams({...filters,sources:'ieee',sort:''},()=>[]);
  for(const key of ['cnki_flag','fund_filter','special_topic'])assert.equal(ieee.has(key),false);
 });
+
+test('CNKI taxonomy survives link restoration and stays scoped to checked CNKI',()=>{
+ const available=['ieee','arxiv','cnki'] as const;
+ const filters=filtersFromSearch('?sources=cnki&inst_tiers=me_9%2Cproj_985&inst_any=gqhau%2C东南大学&ic_tracks=rf_mmwave','25',[...available]);
+ const params=requestParams(filters,()=>[]);
+ assert.equal(params.get('inst_tiers'),'me_9,proj_985');
+ assert.equal(params.get('inst_any'),'gqhau,东南大学');
+ assert.equal(params.get('ic_tracks'),'rf_mmwave');
+ assert.deepEqual(filtersFromSearch(searchHref(filters).slice(1),'25',[...available]),filters);
+ const hidden=requestParams({...filters,sources:'ieee,arxiv'},()=>[]);
+ for(const key of ['inst_tiers','inst_any','ic_tracks'])assert.equal(hidden.has(key),false);
+});

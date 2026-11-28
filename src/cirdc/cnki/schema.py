@@ -298,3 +298,16 @@ CREATE INDEX IF NOT EXISTS docs_download_count ON documents(download_count DESC,
 CREATE INDEX IF NOT EXISTS docs_fund_level ON documents(fund_level, degree_year DESC, id DESC);
 CREATE INDEX IF NOT EXISTS docs_special_topic ON documents(special_topic, degree_year DESC, id DESC);
 """
+
+SQLITE_DDL += """
+CREATE TABLE IF NOT EXISTS paper_institution_tiers (
+    paper_id INTEGER NOT NULL, inst_key TEXT NOT NULL, tier_key TEXT NOT NULL,
+    PRIMARY KEY(paper_id,tier_key));
+CREATE INDEX IF NOT EXISTS idx_inst_tier ON paper_institution_tiers(tier_key,paper_id);
+CREATE INDEX IF NOT EXISTS idx_inst_key ON paper_institution_tiers(inst_key,paper_id);
+CREATE TABLE IF NOT EXISTS paper_ic_tracks (
+    paper_id INTEGER NOT NULL, track_key TEXT NOT NULL,
+    is_primary INTEGER NOT NULL DEFAULT 0, score INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(paper_id,track_key));
+CREATE INDEX IF NOT EXISTS idx_ic_track ON paper_ic_tracks(track_key,paper_id);
+"""

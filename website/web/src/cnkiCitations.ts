@@ -1,3 +1,4 @@
+import {cnkiTaxonomyKeys, type CnkiTaxonomyFilters, type CnkiTierKey, type CnkiTrack} from './cnkiTaxonomy.ts';
 import type {CitationRecord} from './citations';
 
 export type CnkiNativeFlag = 'excellent_thesis' | 'highly_cited' | 'hot_paper' | 'online_first';
@@ -16,6 +17,9 @@ export type CnkiThesis = {
   author?: string;
   advisors?: string[];
   institution?: string;
+  institution_key?: string;
+  institution_tiers?: CnkiTierKey[];
+  ic_tracks?: CnkiTrack[];
   major?: string;
   degree_year?: number | null;
   year?: number | null;
@@ -69,8 +73,8 @@ export function cnkiCitationRecord(thesis: CnkiThesis): CitationRecord {
   };
 }
 
-export type CnkiSearchFilters={q:string;field:string;sort:string;view:string;k:string;terms:string;limit:string;degree:string;institution:string;advisor:string;has_fulltext:string;major:string;clc:string;cnki_flag?:string;fund_filter?:string;special_topic?:string;year_from:string;year_to:string};
-export const cnkiFilterKeys=['q','field','sort','view','k','terms','limit','degree','institution','advisor','has_fulltext','major','clc','cnki_flag','fund_filter','special_topic','year_from','year_to'] as const;
+export type CnkiSearchFilters=Partial<CnkiTaxonomyFilters>&{q:string;field:string;sort:string;view:string;k:string;terms:string;limit:string;degree:string;institution:string;advisor:string;has_fulltext:string;major:string;clc:string;cnki_flag?:string;fund_filter?:string;special_topic?:string;year_from:string;year_to:string};
+export const cnkiFilterKeys=['q','field','sort','view','k','terms','limit','degree','institution','advisor','has_fulltext','major','clc','cnki_flag','fund_filter','special_topic','year_from','year_to',...cnkiTaxonomyKeys] as const;
 export function cnkiSearchParameters(filters:CnkiSearchFilters){
  return new URLSearchParams(Object.fromEntries(cnkiFilterKeys.filter(key=>!!filters[key]).map(key=>[key,filters[key]||''])));
 }

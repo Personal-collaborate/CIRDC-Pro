@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 
 from .cjk import fts_expression, index_text, parse_query
+from .ic_taxonomy import classify_ic_tracks, classify_institution
 from .model import encode, split_list
 from .native_attrs import (
     FLAG_FIELDS,
@@ -99,8 +100,9 @@ def _initialize_index(db):
         for name, declaration in SQLITE_DOCUMENT_COLUMNS.items():
             if name in added:
                 db.execute(f'ALTER TABLE documents ADD COLUMN {name} {declaration}')
-        advisors_present = db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_advisors'").fetchone()
+        names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        advisors_present = 'paper_advisors' in names
+        taxonomy_tables = {'paper_institution_tiers', 'paper_ic_tracks'}
         for statement in SQLITE_DDL.split(';'):
             if statement.strip():
                 db.execute(statement)
@@ -111,6 +113,18 @@ def _initialize_index(db):
                 _update_metadata_fts(db, row_id, doc, bool(deleted))
                 if not advisors_present:
                     _update_advisors(db, row_id, doc, bool(deleted))
+        if not taxonomy_tables.issubset(names) or db.execute("""
+            SELECT EXISTS(SELECT 1 FROM documents WHERE deleted=0)
+                AND NOT EXISTS(SELECT 1 FROM paper_institution_tiers)
+                AND NOT EXISTS(SELECT 1 FROM paper_ic_tracks)
+        """).fetchone()[0]:
+            for row_id, document, institution, unit_code in db.execute(
+                'SELECT id,document,institution,unit_code FROM documents WHERE deleted=0'
+            ):
+                doc = json.loads(document)
+                doc['institution'] = doc.get('institution') or institution
+                doc['unit_code'] = doc.get('unit_code') or unit_code
+                _update_taxonomy(db, row_id, doc)
         db.execute("INSERT INTO metadata_fts(metadata_fts, rank) VALUES('rank', 'bm25(10, 4, 3, 4, 4, 6, 1, 5)')")
 
 
@@ -156,6 +170,7 @@ def _upsert_index_row(db, row_id, doc, content_hash, deleted=False):
                (*(doc.get(key) for key in extra), row_id))
     _update_native(db, row_id, doc)
     _update_advisors(db, row_id, doc, deleted)
+    _update_taxonomy(db, row_id, doc, deleted)
     _update_metadata_fts(db, row_id, doc, deleted)
 
 
@@ -293,6 +308,19 @@ def search(config, query, limit=20, *, field=None, terms='expand'):
 def _sqlite_value(value):
     from datetime import datetime
     return value.isoformat(sep=' ') if isinstance(value, datetime) else value
+
+
+def _update_taxonomy(db, paper_id, doc, deleted=False):
+    db.execute('DELETE FROM paper_institution_tiers WHERE paper_id=?', (paper_id,))
+    db.execute('DELETE FROM paper_ic_tracks WHERE paper_id=?', (paper_id,))
+    if deleted:
+        return
+    institution = classify_institution(doc.get('institution'), doc.get('unit_code'))
+    db.executemany('INSERT INTO paper_institution_tiers(paper_id,inst_key,tier_key) VALUES(?,?,?)',
+                   ((paper_id, institution['inst_key'], tier) for tier in institution['tiers']))
+    db.executemany('INSERT INTO paper_ic_tracks(paper_id,track_key,is_primary,score) VALUES(?,?,?,?)',
+                   ((paper_id, track['key'], track['is_primary'], track['score'])
+                    for track in classify_ic_tracks(doc)))
 
 
 def _update_advisors(db, paper_id, doc, deleted=False):
