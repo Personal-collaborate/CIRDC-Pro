@@ -2,6 +2,7 @@
 
 import fcntl
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -37,6 +38,17 @@ ERROR_FIELDS = ('filename', 'kind', 'error_code', 'diagnostic', 'quarantined_at'
 INBOX_FIELDS = ('exports_pending', 'files_pending', 'processing_count', 'processed_today', 'quarantined_count')
 TOTAL_FIELDS = ('exports_processed', 'files_processed', 'records_ingested', 'bundles_built', 'quarantined_total')
 SERVICE = 'cirdc-cnki-ingest.service'
+COORDINATOR_SERVICE = 'cirdc-cnki-coordinator.service'
+COORDINATOR_TOTAL_FIELDS = ('batches_received', 'records_received', 'empty_shards_confirmed',
+                            'split_shards_reported', 'challenge_pauses')
+COORDINATOR_NODE_STATES = ('idle', 'working', 'cooldown', 'challenge_paused', 'route_blocked', 'offline')
+_ADDRESS_RE = re.compile(r'(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?(?!\d)')
+_IPV6_RE = re.compile(r'(?<![A-Za-z0-9_:])(?:[a-fA-F0-9]{0,4}:){2,}[a-fA-F0-9]{0,4}(?![A-Za-z0-9_:])')
+_SECRET_RE = re.compile(
+    r"""(?i)(?:\bBearer\s+[A-Za-z0-9._~+/=-]+|\b(?:https?|socks5h?)://[^\s"'<>]+"""
+    r"""|\bssh\s+[^\n"'<>]+|(?<![A-Za-z0-9._-])[\w.-]+@[\w.-]+"""
+    r"""|\b(?:token|password|secret|cookie)\s*[:=]\s*[^\s,;}]+)"""
+)
 
 
 def _json_object(path, *, limit=None):
@@ -90,6 +102,30 @@ def _safe_value(value):
     if isinstance(value, float) and not math.isfinite(value):
         return None
     return value
+
+
+def _hide_ipv6(match):
+    try:
+        ipaddress.IPv6Address(match[0])
+    except ValueError:
+        return match[0]
+    return '[地址已隐藏]'
+
+
+def _clean_coord_text(value, *, limit=256):
+    if not isinstance(value, str):
+        return None
+    text = ''.join(char if char.isprintable() else ' ' for char in value
+                   if char.isprintable() or char.isspace()).strip()
+    text = _ADDRESS_RE.sub('[地址已隐藏]', text)
+    text = _IPV6_RE.sub(_hide_ipv6, text)
+    text = _SECRET_RE.sub('[已隐藏]', text)
+    # The snapshot contract uses this exact marker for a verification page.
+    if text != 'url:/verify':
+        text = _safe_value(text)
+    if not isinstance(text, str):
+        return None
+    return text.strip()[:limit] or None
 
 
 def _receipt(value, fields):
@@ -174,6 +210,60 @@ def _quarantine(inbox):
 
 def _count(value):
     return value if type(value) is int and value >= 0 else 0
+
+
+def _coordinator(state):
+    raw = _json_object(state / 'coordinator-status.json', limit=64 * 1024)
+    if not raw:
+        return {
+            'configured': False, 'service': COORDINATOR_SERVICE, 'status': 'offline',
+            'paused': False, 'updated_at': None, 'heartbeat_epoch': None, 'leases_active': 0,
+            'totals': dict.fromkeys(COORDINATOR_TOTAL_FIELDS, 0), 'nodes': [],
+        }
+
+    totals_raw = raw.get('totals')
+    nodes_raw = raw.get('nodes')
+    nodes = []
+    if isinstance(nodes_raw, list):
+        for item in nodes_raw[:16]:
+            if not isinstance(item, dict):
+                continue
+            node_id = _clean_coord_text(item.get('node_id'), limit=64)
+            if not node_id or not re.fullmatch(SCOPE, node_id):
+                continue
+            raw_state = item.get('state')
+            raw_shard = item.get('active_shard')
+            last_seen_epoch = item.get('last_seen_epoch')
+            nodes.append({
+                'node_id': node_id,
+                'label': _clean_coord_text(item.get('label'), limit=80) or node_id,
+                'state': raw_state if raw_state in COORDINATOR_NODE_STATES else 'offline',
+                'route_mode': _clean_coord_text(item.get('route_mode'), limit=64),
+                'route_verified': item.get('route_verified') is True,
+                'active_shard': raw_shard if (isinstance(raw_shard, str) and SHARD_ID.fullmatch(raw_shard)
+                                              and not _ADDRESS_RE.search(raw_shard)) else None,
+                'last_seen_at': _clean_coord_text(item.get('last_seen_at'), limit=64),
+                'last_seen_epoch': _safe_value(last_seen_epoch) if type(last_seen_epoch) in (int, float) else None,
+                'batches_uploaded': _count(item.get('batches_uploaded')),
+                'records_exported': _count(item.get('records_exported')),
+                'empty_confirmed': _count(item.get('empty_confirmed')),
+                'challenge_reason': _clean_coord_text(item.get('challenge_reason'), limit=120),
+                'takeover_available': item.get('takeover_available') is True,
+            })
+
+    heartbeat_epoch = raw.get('heartbeat_epoch')
+    return {
+        'configured': True,
+        'service': _clean_coord_text(raw.get('service'), limit=80) or COORDINATOR_SERVICE,
+        'status': _clean_coord_text(raw.get('status'), limit=32) or 'active',
+        'paused': raw.get('paused') is True,
+        'updated_at': _clean_coord_text(raw.get('updated_at'), limit=64),
+        'heartbeat_epoch': _safe_value(heartbeat_epoch) if type(heartbeat_epoch) in (int, float) else None,
+        'leases_active': _count(raw.get('leases_active')),
+        'totals': {field: _count(totals_raw.get(field)) if isinstance(totals_raw, dict) else 0
+                   for field in COORDINATOR_TOTAL_FIELDS},
+        'nodes': nodes,
+    }
 
 
 def _group(scope):
@@ -479,6 +569,7 @@ def routes(accounts, response):
         inbox, state, root = cfg
         heartbeat, jobs = _heartbeat(inbox, state)
         return response({'enabled': True, 'heartbeat': heartbeat, 'recent_jobs': jobs,
+                         'coordinator': _coordinator(state),
                          'quarantine_errors': _quarantine(inbox), 'shards_summary': _shard_summary(_ledger(root))})
 
     def shards(request):

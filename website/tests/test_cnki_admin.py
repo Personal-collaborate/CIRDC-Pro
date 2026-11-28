@@ -212,6 +212,118 @@ def test_offline_counts_and_dynamic_reader_config_fallback(admin, configured, mo
     assert client.get(BASE + '/overview').json()['heartbeat']['status'] == 'backoff'
 
 
+@pytest.mark.parametrize('content', [None, b'{', b'[]', b'{}', b'{"padding":"' + b'x' * (64 * 1024) + b'"}'],
+                         ids=['missing', 'invalid', 'non-object', 'empty', 'oversized'])
+def test_overview_defaults_when_coordinator_snapshot_is_unavailable(admin, configured, content):
+    client, _ = admin
+    _, state, _, _ = configured
+    snapshot = state / 'coordinator-status.json'
+    if content is not None:
+        state.mkdir()
+        snapshot.write_bytes(content)
+    result = client.get(BASE + '/overview')
+    assert result.status_code == 200
+    assert result.json()['coordinator'] == {
+        'configured': False, 'service': 'cirdc-cnki-coordinator.service', 'status': 'offline',
+        'paused': False, 'updated_at': None, 'heartbeat_epoch': None, 'leases_active': 0,
+        'totals': {'batches_received': 0, 'records_received': 0, 'empty_shards_confirmed': 0,
+                   'split_shards_reported': 0, 'challenge_pauses': 0},
+        'nodes': [],
+    }
+    if content is None:
+        assert not state.exists()
+
+
+def test_overview_reads_current_three_node_coordinator_snapshot(admin, configured):
+    client, _ = admin
+    _, state, _, _ = configured
+    snapshot = state / 'coordinator-status.json'
+    totals = {'batches_received': 18, 'records_received': 4120, 'empty_shards_confirmed': 9,
+              'split_shards_reported': 1, 'challenge_pauses': 1}
+    value = {
+        'service': 'cirdc-cnki-coordinator.service', 'status': 'active', 'paused': False,
+        'updated_at': '2026-11-28T08:20:00Z', 'heartbeat_epoch': 1795854000.0,
+        'leases_active': 2, 'totals': totals,
+        'nodes': [
+            {'node_id': 'fixture-campus', 'label': 'Campus network', 'state': 'working',
+             'route_mode': 'direct_campus', 'route_verified': True, 'active_shard': 'CDFD/CLC/TN43/2025',
+             'last_seen_at': '2026-11-28T08:19:58Z', 'last_seen_epoch': 1795853998.0,
+             'batches_uploaded': 8, 'records_exported': 1840, 'empty_confirmed': 4,
+             'challenge_reason': None, 'takeover_available': False},
+            {'node_id': 'fixture-mac', 'state': 'idle', 'route_verified': True,
+             'batches_uploaded': 6, 'records_exported': 1480, 'empty_confirmed': 3},
+            {'node_id': 'fixture-desktop', 'state': 'challenge_paused', 'route_mode': 'socks5_vpn_guard',
+             'batches_uploaded': 4, 'records_exported': 800, 'empty_confirmed': 2,
+             'challenge_reason': 'url:/verify', 'takeover_available': True},
+        ],
+    }
+    write_json(snapshot, value)
+    original = snapshot.read_bytes(), snapshot.stat().st_mtime_ns
+    result = client.get(BASE + '/overview')
+    assert result.status_code == 200
+    coordinator = result.json()['coordinator']
+    assert coordinator == {**value, 'configured': True, 'nodes': coordinator['nodes']}
+    campus, macmini, desktop = coordinator['nodes']
+    assert campus == value['nodes'][0]
+    assert macmini['node_id'] == macmini['label'] == 'fixture-mac'
+    assert macmini['state'] == 'idle'
+    assert all(desktop[key] == expected for key, expected in value['nodes'][2].items())
+    assert (snapshot.read_bytes(), snapshot.stat().st_mtime_ns) == original
+
+    value['nodes'][2].update(state='route_blocked', takeover_available=False)
+    write_json(snapshot, value)
+    desktop = client.get(BASE + '/overview').json()['coordinator']['nodes'][2]
+    assert desktop['state'] == 'route_blocked'
+    assert desktop['takeover_available'] is False
+
+
+def test_overview_filters_private_coordinator_data(admin, configured):
+    client, _ = admin
+    _, state, raw, _ = configured
+    path = str(raw / 'private' / 'state.json')
+    url = 'https://snapshot.example.invalid/verify?value=synthetic-query'
+    proxy = 'socks5h://snapshot.example.invalid:1080'
+    address = '192.0.2.10'
+    ipv6 = '2001:db8::10'
+    login = 'fixture-user@snapshot.example.invalid'
+    hint = f'ssh -L 9443:{address}:443 {login}'
+    write_json(state / 'coordinator-status.json', {
+        'service': f'token=synthetic-service-token {url}',
+        'status': 'Bearer synthetic-bearer-token',
+        'updated_at': f'connection from {ipv6}',
+        'heartbeat_epoch': float('nan'),
+        'totals': {'batches_received': True, 'records_received': -1, 'private_value': path},
+        'nodes': [
+            {'node_id': address},
+            {'node_id': 'fixture-node', 'label': f'node at {address}:9443',
+             'state': 'unrecognized', 'route_mode': f'proxy {proxy} {login}', 'route_verified': 'true',
+             'active_shard': f'CDFD/UNIT/{address}/2025', 'last_seen_at': path,
+             'last_seen_epoch': True, 'challenge_reason': 'cookie=synthetic-cookie',
+             'takeover_available': 1, 'takeover_hint': hint},
+            {'node_id': 'fixture-backup', 'challenge_reason': hint},
+        ],
+    })
+    result = client.get(BASE + '/overview')
+    assert result.status_code == 200
+    for private in (address, ipv6, path, url, proxy, login, 'snapshot.example.invalid', 'synthetic-query',
+                    'synthetic-service-token', 'synthetic-bearer-token', 'synthetic-cookie', 'ssh -L',
+                    'takeover_hint', 'private_value'):
+        assert private not in result.text
+    coordinator = result.json()['coordinator']
+    assert coordinator['service'] == '[已隐藏] [已隐藏]'
+    assert coordinator['heartbeat_epoch'] is None
+    assert not any(coordinator['totals'].values())
+    node, backup = coordinator['nodes']
+    assert node['label'] == 'node at [地址已隐藏]'
+    assert node['state'] == 'offline'
+    assert node['active_shard'] is None
+    assert node['last_seen_at'] == '[路径已隐藏]'
+    assert node['last_seen_epoch'] is None
+    assert node['route_verified'] is False
+    assert node['takeover_available'] is False
+    assert backup['challenge_reason'] == '[已隐藏]'
+
+
 def test_shard_filters_pagination_and_hints(admin, shard_catalog):
     client, _ = admin
     path = BASE + '/shards'

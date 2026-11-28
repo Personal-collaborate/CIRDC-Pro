@@ -15,6 +15,8 @@ const successfulJobs = new Set(['complete', 'completed', 'done', 'ingested', 'ok
 const failedJobs = new Set(['error', 'failed', 'quarantined', 'rejected']);
 const labels: Record<string, string> = {
  active: '运行中', backoff: '退避中', degraded: '运行异常', offline: '离线',
+ idle: '空闲', working: '采集中', cooldown: '冷却中',
+ challenge_paused: '验证挂起', route_blocked: '路由受阻', awaiting_coordinator: '待启动',
  pending: '待采集', empty_confirmed: '确认无数据', split: '待拆分',
  success: '已入库', ingested: '已入库', ok: '已入库', processed: '已入库', succeeded: '已入库',
  quarantined: '已隔离', error: '失败', rejected: '已拒绝',
@@ -38,6 +40,21 @@ type Job = {
 type Quarantine = {
  filename?: string; kind?: string; error_code?: string; diagnostic?: string; quarantined_at?: string;
 };
+type CoordinatorNode = {
+ node_id: string; label: string; state: string; route_mode?: string | null; route_verified: boolean;
+ active_shard?: string | null; last_seen_at?: string | null;
+ batches_uploaded: number; records_exported: number; empty_confirmed: number;
+ challenge_reason?: string | null; takeover_available: boolean;
+};
+type CoordinatorStatus = {
+ configured: boolean; service: string; status: string; paused: boolean;
+ updated_at: string | null; leases_active: number;
+ totals: {
+  batches_received: number; records_received: number; empty_shards_confirmed: number;
+  split_shards_reported: number; challenge_pauses: number;
+ };
+ nodes: CoordinatorNode[];
+};
 type Overview = {
  enabled: true;
  heartbeat: {
@@ -45,6 +62,7 @@ type Overview = {
   inbox: {exports_pending: number; files_pending: number; processing_count: number; processed_today: number};
   totals: {records_ingested: number; bundles_built: number};
  };
+ coordinator?: CoordinatorStatus;
  recent_jobs: Job[];
  quarantine_errors: Quarantine[];
  shards_summary: {
@@ -78,10 +96,11 @@ function laneLabel(kind?: string) {
 }
 
 function StatusBadge({status}: {status: string}) {
- const style = successfulJobs.has(status) || status === 'active' ? 'complete'
-  : failedJobs.has(status) || status === 'offline' ? 'failed'
-  : ['backoff', 'degraded', 'split'].includes(status) ? 'pending' : status;
- return <span className={'badge ' + style}>{t(labels[status] || statusNames[status] || status)}</span>;
+ const style = successfulJobs.has(status) || ['active', 'working'].includes(status) ? 'complete'
+  : failedJobs.has(status) || ['offline', 'challenge_paused', 'route_blocked'].includes(status) ? 'failed'
+  : ['backoff', 'degraded', 'split', 'idle', 'cooldown', 'awaiting_coordinator'].includes(status) ? 'pending' : status;
+ const label = labels[status] || statusNames[status] || status;
+ return <span className={'badge ' + style}>{typeof label === 'string' ? t(label) : status}</span>;
 }
 
 function Card({label, value, detail}: {label: string; value: ReactNode; detail: ReactNode}) {
@@ -109,6 +128,53 @@ function Summary({value}: {value: Extract<Overview, {enabled: true}>}) {
    detail={shards.by_group.filter(group => group.group !== 'OTHER')
     .map(group => `${group.group} ${fmt(group.complete)}/${fmt(group.total)}`).join(' · ')}/>
  </div>;
+}
+
+function CoordinatorSection({value}: {value: Extract<Overview, {enabled: true}>}) {
+ const coord = value.coordinator;
+ return <section className="panel">
+  <h2>{t('多节点采集协调器')}</h2>
+  {!coord?.configured || !coord.nodes.length
+   ? <p className="muted" role="status">{t('协调器未启动 / 暂无节点上报')}</p>
+   : <>
+    <div className="actions">
+     <StatusBadge status={coord.paused ? 'paused' : coord.status}/>
+     <span className="muted">
+      {t('活跃租约 {leases} · 已接收 {batches} 批 / {records} 条 · 已确认空片 {empty} · 更新于 {time}', {
+       leases: fmt(coord.leases_active), batches: fmt(coord.totals.batches_received),
+       records: fmt(coord.totals.records_received), empty: fmt(coord.totals.empty_shards_confirmed),
+       time: time(coord.updated_at || undefined),
+      })}
+     </span>
+    </div>
+    {coord.nodes.filter(node => node.state === 'challenge_paused' || node.state === 'route_blocked'
+     || node.takeover_available).map(node =>
+     <div key={node.node_id} className="error-box" role="alert">
+      <strong>{node.node_id}</strong>{' · '}<StatusBadge status={node.state}/>
+      {' · '}{node.challenge_reason || '—'}{' · takeover_available: '}{node.takeover_available ? 'true' : 'false'}
+     </div>)}
+    <div className="table-scroll" tabIndex={0} role="region" aria-label={t('多节点采集协调器')}>
+     <table>
+      <thead><tr>{['节点', '状态', '路由', '当前分片', '批次 / 记录 / 空片', '挂起 / 接管', '最近心跳']
+       .map(label => <th key={label} scope="col">{t(label)}</th>)}</tr></thead>
+      <tbody>{coord.nodes.map(node => <tr key={node.node_id}>
+       <th scope="row">
+        <code>{node.node_id}</code>
+        {node.label !== node.node_id && <div className="muted">{node.label}</div>}
+       </th>
+       <td><StatusBadge status={node.state}/></td>
+       <td>{node.route_mode || '—'} · {node.route_verified ? t('已验证') : t('未验证')}</td>
+       <td>{node.active_shard ? <code>{node.active_shard}</code> : '—'}</td>
+       <td>{fmt(node.batches_uploaded)} / {fmt(node.records_exported)} / {fmt(node.empty_confirmed)}</td>
+       <td>
+        {node.challenge_reason || '—'} · {node.takeover_available ? t('可接管') : t('不可接管')}
+       </td>
+       <td>{time(node.last_seen_at || undefined)}</td>
+      </tr>)}</tbody>
+     </table>
+    </div>
+   </>}
+ </section>;
 }
 
 function receiptKey(job: Job) {
@@ -384,11 +450,12 @@ export default function CnkiAdminDesk() {
 
  useEffect(() => { void refresh(); }, [refresh]);
  const polling = uploads.some(upload => ['waiting', 'uploading', 'queued'].includes(upload.state));
+ const refreshInterval = polling ? 3000 : overview?.enabled ? 10000 : null;
  useEffect(() => {
-  if (!polling) return;
-  const timer = setInterval(() => { if (!document.hidden) void refresh(); }, 3000);
+  if (refreshInterval === null) return;
+  const timer = setInterval(() => { if (!document.hidden) void refresh(); }, refreshInterval);
   return () => clearInterval(timer);
- }, [polling, refresh]);
+ }, [refreshInterval, refresh]);
 
  function update(id: string, patch: Partial<Upload>) {
   setUploads(previous => previous.map(upload => upload.id === id ? {...upload, ...patch} : upload));
@@ -453,6 +520,7 @@ export default function CnkiAdminDesk() {
   {overview?.enabled === false && <p className="notice" role="status">{t('知网管理投递目录尚未配置。')}</p>}
   {overview?.enabled && <>
    <Summary value={overview}/>
+   <CoordinatorSection value={overview}/>
    <section className="panel">
     <h2>{t('投递文件')}</h2>
     <div className={'cnki-dropzone' + (dragging ? ' is-dragging' : '')}
