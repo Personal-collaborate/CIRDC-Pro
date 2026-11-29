@@ -22,7 +22,8 @@ import BackToTop from './BackToTop';
 import SelectionCopy from './SelectionCopy';
 import PageSizeControl,{normalizePageSize,storedPageSize,pageSizePreference} from './PageSizeControl';
 import PaperSelectionToolbar from './PaperSelectionToolbar';
-import {OverviewCards,type CnkiOverviewCount} from './Overview';
+import {HomeOverview,type CnkiOverviewCount} from './Overview';
+import {validCount} from './homeOverview';
 import SearchInsights,{MatchReasons,PassageHits as IeeePassageHits,Highlighted} from './SearchInsights';
 import PaperDetail,{readingHref} from './PaperDetail';
 import PaperSearchControls from './PaperSearchControls';
@@ -113,8 +114,8 @@ function UnifiedSearchPage(){
  const [countFailed,setCountFailed]=useState(false),[venuesFailed,setVenuesFailed]=useState(false);
  const [insight,setInsight]=useState<{query?:QueryInfo;fulltext?:FulltextStatus|null;exact:boolean}>({exact:true});
  const initial=useMemo(()=>{const f=filtersFromSearch(location.search,storedPageSize());f.limit=normalizePageSize(f.limit);f.venue_tags=selectedVenueFamilies(f.venue_tags).map(x=>x.key).join(',');return f;},[]);
- const [filters,setFilters]=useState<UnifiedFilters>(initial),[applied,setApplied]=useState<UnifiedFilters>(initial),[venueText,setVenueText]=useState(initial.venue),[venues,setVenues]=useState<Venue[]>([]),[index,setIndex]=useState<Index>(),[arxivIndexed,setArxivIndexed]=useState<number>();
- const [cnkiOverview,setCnkiOverview]=useState<(CnkiOverviewCount&CnkiFilterOverview)|null|undefined>(()=>configuredSources().includes('cnki')?null:undefined);
+ const [filters,setFilters]=useState<UnifiedFilters>(initial),[applied,setApplied]=useState<UnifiedFilters>(initial),[venueText,setVenueText]=useState(initial.venue),[venues,setVenues]=useState<Venue[]>([]),[index,setIndex]=useState<Index>(),[arxivIndexed,setArxivIndexed]=useState<number|null>(null);
+ const [cnkiOverview,setCnkiOverview]=useState<(CnkiOverviewCount&CnkiFilterOverview)|null>(null);
  const [cursor,setCursor]=useState<string|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState(''),[total,setTotal]=useState<number|null>(null),[rowInfo,setRowInfo]=useState<SourceInfo>(),[countInfo,setCountInfo]=useState<SourceInfo>(),[notes,setNotes]=useState<SourceNote[]>([]);
  const [detail,setDetail]=useState<string|null>(window.location.pathname.match(/^\/papers\/(\d+)/)?.[1]||null);
  const sources=selectedSources(applied.sources),draftSources=selectedSources(filters.sources),ieee=draftSources.includes('ieee'),arxiv=draftSources.includes('arxiv'),cnki=draftSources.includes('cnki'),both=draftSources.length>1;
@@ -166,11 +167,12 @@ function UnifiedSearchPage(){
  useEffect(()=>{
   if(detail||sourceOverviews.current)return;
   sourceOverviews.current=true;
-  void api('/api/arxiv/overview').then(v=>setArxivIndexed(v.indexed)).catch(()=>{});
+  void api('/api/arxiv/overview').then(v=>setArxivIndexed(validCount(v?.indexed))).catch(()=>setArxivIndexed(null));
   if(configuredSources().includes('cnki'))void api('/api/cnki/overview').then(v=>{
-   const fulltext=v.fulltext_ready_total??v.fulltext_ready;
-   setCnkiOverview({...v,papers_total:Number(v.papers_total??v.indexed??0),fulltext_ready_total:typeof fulltext==='number'?fulltext:undefined});
-  }).catch(()=>{});
+   const papersTotal=validCount(v?.papers_total??v?.indexed);
+   const fulltext=validCount(v?.fulltext_ready_total??v?.fulltext_ready);
+   setCnkiOverview({...v,papers_total:papersTotal,fulltext_ready_total:fulltext});
+  }).catch(()=>setCnkiOverview(null));
  },[detail]);
  async function overview(){try{const r=await api('/api/overview');setIndex(r.index);}catch(e){setError((e as Error).message);}}
  /** Returning from an arXiv detail page restores the list that opened it, when its query still matches. */
@@ -301,7 +303,7 @@ function UnifiedSearchPage(){
  const selectedRows=rows.filter(row=>selectedKeys.has(row.number));
  const linkParams=new URLSearchParams(activeEntries(applied));
  return <><main id="main" className="workspace reader-workspace" data-copy-scope>
-  <div className="reader-hero"><div className="reader-hero-title"><h1 className="search-page-title" ref={browseTop} tabIndex={-1}>{title}</h1></div><OverviewCards overview={index?.overview} compact arxiv={arxivIndexed??null} cnki={cnkiOverview}/></div>
+  <div className="reader-hero"><div className="reader-hero-title"><h1 className="search-page-title" ref={browseTop} tabIndex={-1}>{title}</h1></div><HomeOverview overview={index?.overview} arxiv={arxivIndexed} cnki={cnkiOverview}/></div>
   <PaperSearchControls sorts={draftSources.length===1&&cnki?['relevance','year','cited','downloads']:undefined} chronologicalLabel={chronological} defaultSort={effectiveSort({q:filters.q,sort:''})} value={{...filters,sort:effectiveSort(filters)}} fields={fields} busy={busy} invalid={invalidYearRange(filters)} placeholder={placeholder} scope={<SourcePicker value={filters.sources} disabled={busy&&!rows.length} onChange={changeSources}/>} onQuery={q=>update('q',q)} onOption={updateSearchOption} onSubmit={submit}/>
 
   <div className="reader-layout">

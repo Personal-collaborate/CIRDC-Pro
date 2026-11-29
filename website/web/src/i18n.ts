@@ -1052,3 +1052,15 @@ Object.assign(messages,{
  "已确认当前无可获取的 PDF":"Confirmed no PDF is available",
  "PDF 已就绪，可点击阅读":"PDF ready to read"
 });
+Object.assign(messages,{
+ "知网硕博论文":"CNKI theses",
+ "{n} 篇":"{n} papers",
+ "{n} 篇全文就绪":"{n} full texts ready",
+ "全文就绪暂不可用":"Full-text count unavailable",
+ "暂不可用":"Unavailable",
+ "阅读资源":"Reading resources",
+ "IEEE 精选正文":"IEEE curated full text",
+ "覆盖率 {rate} · 分母：{denominator} 篇 IEEE 论文":"Coverage {rate} · Denominator: {denominator} IEEE papers",
+ "覆盖率 {rate} · 分母：{denominator} 篇精选范围内记录":"Coverage {rate} · Denominator: {denominator} curated-scope records",
+ "覆盖率暂不可用":"Coverage unavailable"
+});

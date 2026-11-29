@@ -1,12 +1,14 @@
-import type React from 'react';
+import React,{useId,useState} from 'react';
 import {t,locale,localizedText} from './i18n';
 import {coverageDisplay} from './resourceCoverage';
+import {buildReadingResourceMetrics,buildSourceStatCards,type CnkiOverviewCount} from './homeOverview';
 import {fmt,time} from './format';
+import Icon from './Icon';
 import type {Index,Overview} from './types';
 
-export type CnkiOverviewCount={papers_total:number;fulltext_ready_total?:number};
+export type {CnkiOverviewCount};
 
-/** `arxiv` (the indexed arXiv count) switches the venue counts to one count per source, for the unified search. */
+/** Admin index overview cards; kept separate from the reader homepage layout. */
 export function OverviewCards({overview,compact=false,arxiv,cnki}:{overview?:Overview;compact?:boolean;arxiv?:number|null;cnki?:CnkiOverviewCount|null}){
  if(!overview)return null;
  const n=(kind:string)=>overview.venues.find(v=>v.kind===kind)?.n||0;
@@ -14,7 +16,7 @@ export function OverviewCards({overview,compact=false,arxiv,cnki}:{overview?:Ove
  const cells:{label:string;value:string;hint?:string;tooltip?:string;coverage?:boolean;showHint?:boolean}[]=arxiv!==undefined?[{label:t('IEEE 论文'),value:fmt(overview.papers)},{label:t('arXiv 论文'),value:arxiv===null?'—':fmt(arxiv)}]:[{label:t('论文记录'),value:fmt(overview.papers)},{label:t('期刊'),value:fmt(n('Journals'))},{label:t('会议系列'),value:fmt(n('Conferences'))}];
  if(arxiv!==undefined&&cnki!==undefined){
   const hint=typeof cnki?.fulltext_ready_total==='number'?t('全文就绪 {n} 篇',{n:fmt(cnki.fulltext_ready_total)}):undefined;
-  cells.push({label:t('知网硕博'),value:cnki===null?'—':fmt(cnki.papers_total),hint,tooltip:hint,showHint:true});
+  cells.push({label:t('知网硕博'),value:cnki===null||cnki.papers_total===null?'—':fmt(cnki.papers_total),hint,tooltip:hint,showHint:true});
  }
  for(const metric of metrics){
   const coverage=coverageDisplay(metric,overview.papers,locale());
@@ -26,6 +28,53 @@ export function OverviewCards({overview,compact=false,arxiv,cnki}:{overview?:Ove
  }
  return <div className={'stats'+(compact?' stats-compact':'')} role="group" aria-label={t('数据库概览')} tabIndex={compact?0:undefined} style={{'--overview-columns':cells.length} as React.CSSProperties}>{cells.map((cell,index)=><div className={'stat'+(cell.coverage?' stat-coverage':'')} key={index} title={cell.tooltip||cell.hint||undefined}><span>{cell.label}</span><strong>{cell.value}</strong>{cell.hint&&(!compact||cell.coverage||cell.showHint)&&<small>{cell.hint}</small>}</div>)}</div>;
 }
+
+export function HomeOverview({overview,arxiv,cnki}:{overview?:Overview;arxiv?:number|null;cnki?:CnkiOverviewCount|null}){
+ const [resourcesOpen,setResourcesOpen]=useState(false);
+ const panelId=useId();
+ const lang=locale();
+ const sourceCards=buildSourceStatCards({overview,arxiv,cnki});
+ const resourceMetrics=buildReadingResourceMetrics(overview,lang);
+ return <>
+  <div className="home-overview-controls">
+   <div className="stats stats-compact" role="group" aria-label={t('数据库概览')} tabIndex={0} style={{'--overview-columns':sourceCards.length} as React.CSSProperties}>
+    {sourceCards.map(card=>{
+     const valueText=card.count!==null?t('{n} 篇',{n:fmt(card.count)}):t('暂不可用');
+     const subText=card.showFulltextLine?(card.fulltextReady!==null&&card.fulltextReady!==undefined?t('{n} 篇全文就绪',{n:fmt(card.fulltextReady)}):t('全文就绪暂不可用')):undefined;
+     return <div className={'stat'+(card.count===null?' is-unavailable':'')} key={card.id}>
+      <span>{t(card.labelKey)}</span>
+      <strong>{valueText}</strong>
+      {subText&&<small>{subText}</small>}
+     </div>;
+    })}
+   </div>
+   <button type="button" className="reading-resources-toggle" aria-expanded={resourcesOpen} aria-controls={panelId} onClick={()=>setResourcesOpen(open=>!open)}>
+    <span>{t('阅读资源')}</span>
+    <Icon name="down" className="disclosure-caret"/>
+   </button>
+  </div>
+  <section id={panelId} className="reading-resources-panel" aria-label={t('阅读资源')} hidden={!resourcesOpen}>
+   <div className="reading-resources-grid">
+    {resourceMetrics.map(metric=>{
+     const countText=metric.count!==null?t('{n} 篇',{n:fmt(metric.count)}):t('暂不可用');
+     const metaText=metric.count===null?undefined:metric.rate&&metric.denominator!==null
+      ?(metric.denominatorKind==='ieee'
+       ?t('覆盖率 {rate} · 分母：{denominator} 篇 IEEE 论文',{rate:metric.rate,denominator:fmt(metric.denominator)})
+       :t('覆盖率 {rate} · 分母：{denominator} 篇精选范围内记录',{rate:metric.rate,denominator:fmt(metric.denominator)}))
+      :t('覆盖率暂不可用');
+     const scopeNote=metric.id==='body'&&metric.note||metric.note_i18n?localizedText(metric.note_i18n,metric.note||''):'';
+     return <article className={'reading-resource-card'+(metric.count===null?' is-unavailable':'')} key={metric.id} data-metric={metric.id}>
+      <span className="reading-resource-label">{t(metric.labelKey)}</span>
+      <strong className="reading-resource-value">{countText}</strong>
+      {metaText&&<small className="reading-resource-meta">{metaText}</small>}
+      {metric.id==='body'&&scopeNote&&<p className="reading-resource-note">{scopeNote}</p>}
+     </article>;
+    })}
+   </div>
+  </section>
+ </>;
+}
+
 export function IndexStatus({index}:{index?:Index}){
  if(!index)return null;
  const total=index.overview?.papers||0,finished=index.phase==='ready',stale=!index.checked_at||Date.now()-new Date(index.checked_at).getTime()>120000;
