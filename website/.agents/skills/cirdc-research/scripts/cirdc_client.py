@@ -345,6 +345,35 @@ class Client:
     def cnki_resources(self, paper_id):
         return self.request("/papers/" + self.number(paper_id) + "/resources", prefix=CNKI_PREFIX)
 
+    def cnki_ensure(self, paper_id, retry=False):
+        return self.request("/cnki/papers/" + self.number(paper_id) + "/ensure",
+                            data={"retry": bool(retry)}, prefix=PREFIX)
+
+    def cnki_status(self, request_id, wait_seconds=0):
+        if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", request_id):
+            raise ClientError({"error": "invalid_request_id"})
+        if type(wait_seconds) not in (int, float) or not 0 <= wait_seconds <= 30:
+            raise ClientError({"error": "invalid_wait_seconds"})
+        path = "/cnki/requests/" + request_id
+        deadline = time.monotonic() + wait_seconds
+        last = None
+        while True:
+            remaining = deadline - time.monotonic()
+            if last is not None and remaining <= 0:
+                return last
+            try:
+                value = self.request(path, prefix=PREFIX, timeout=max(0.001, remaining) if wait_seconds else 45)
+            except ClientError as error:
+                if last is not None and time.monotonic() >= deadline and error.value.get("failure_kind") == "timeout":
+                    return last
+                error.value.update(request_id=request_id, status_url=self.base_url + PREFIX + path)
+                raise
+            if not wait_seconds or value.get("state") not in ("queued", "downloading", "staged", "converting"):
+                return value
+            last = value
+            delay = value.get("retry_after_seconds") or value.get("retry_after") or 5
+            time.sleep(min(delay, max(0, deadline - time.monotonic())))
+
     def cnki_read(self, paper_id, format="markdown", cursor=None, version=None, limit=12000):
         return self.request("/papers/" + self.number(paper_id) + "/content",
             params={"format": format, "cursor": cursor, "version": version, "limit": limit}, prefix=CNKI_PREFIX)
@@ -539,6 +568,12 @@ def main(argv=None):
     commands.add_parser("cnki-resolve").add_argument("identifier")
     commands.add_parser("cnki-paper").add_argument("paper_id")
     commands.add_parser("cnki-resources").add_argument("paper_id")
+    cnki_ensure = commands.add_parser("cnki-ensure")
+    cnki_ensure.add_argument("paper_id")
+    cnki_ensure.add_argument("--retry", action="store_true")
+    cnki_status = commands.add_parser("cnki-status")
+    cnki_status.add_argument("request_id")
+    cnki_status.add_argument("--wait-seconds", type=float, default=0)
     lineage = commands.add_parser("cnki-advisors")
     for flag in ("institution", "query", "degree"):
         lineage.add_argument("--" + flag, default="")

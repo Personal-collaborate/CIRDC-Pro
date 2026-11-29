@@ -158,6 +158,18 @@ class ResearchMCP:
                 return await self.request(ctx, f'/papers/{paper_id}/content', params={'format': format,
                     'cursor': cursor, 'version': version, 'limit': limit}, prefix='/api/cnki')
 
+            @server.tool(annotations=acquire, structured_output=True)
+            async def ensure_cnki_resources(ctx: Context, paper_id: int, retry: bool = False) -> dict[str, Any]:
+                """Request a missing CNKI PDF or join its active request. Preserve the receipt."""
+                return await self.request(ctx, f'/cnki/papers/{paper_id}/ensure', data={'retry': retry})
+
+            @server.tool(annotations=readonly, structured_output=True)
+            async def get_cnki_request(ctx: Context, request_id: str) -> dict[str, Any]:
+                """Read a CNKI full-text request receipt without submitting or retrying work."""
+                if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', request_id):
+                    return {'status': 'error', 'error': 'invalid_request_id'}
+                return await self.request(ctx, f'/cnki/requests/{request_id}')
+
         def invalid_number(number):
             return {'status': 'error', 'error': 'invalid_number'} if not re.fullmatch(NUMBER, number) else None
 

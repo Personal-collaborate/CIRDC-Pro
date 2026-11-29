@@ -611,8 +611,8 @@ class Response:
 
 
 class TaskSession:
-    def __init__(self, *, state="completed", external=False):
-        self.calls, self.state, self.external = [], state, external
+    def __init__(self, *, state="completed", external=False, version="4.1.3"):
+        self.calls, self.state, self.external, self.version = [], state, external, version
     def request(self, method, url, **kwargs):
         self.calls.append((method, url, kwargs))
         api = "https://mineru.example"
@@ -624,18 +624,19 @@ class TaskSession:
             return Response()
         if url == api + "/v1/tasks/job-test":
             return Response({"status": self.state, "files": [{"file_id": "file-test", "status": self.state,
-                "parse": {"parser_version": "4.1.3"},
+                "parse": {"parser_version": self.version},
                 "result_url": ("https://storage.example" if self.external else api) + "/result"}]})
         return Response(content=zip_bytes({"content_list.json": '[{"type":"text","text":"complete","page_idx":0}]'}))
 
 
-def test_mineru_41_tasks_upload_poll_zip_and_secret_boundary(tmp_path):
+@pytest.mark.parametrize("version", ["4.1.3", "4.2.3"])
+def test_mineru_tasks_upload_poll_zip_and_secret_boundary(tmp_path, version):
     pdf = tmp_path / "p.pdf"
     pdf.write_bytes(pdf_bytes())
-    session = TaskSession(external=True)
+    session = TaskSession(external=True, version=version)
     result = mineru.fetch_output(pdf, tmp_path / "output", {"endpoint": "https://mineru.example", "api_key": "synthetic-token",
                                   "allowed_origins": ["https://storage.example"]}, session=session, sleep=lambda _: None)
-    assert result["parser_version"] == "4.1.3"
+    assert result["parser_version"] == version
     assert (tmp_path / "output/content_list.json").exists()
     assert session.calls[0][2]["json"]["output_formats"] == ["default"]
     assert "Authorization" not in session.calls[-1][2]["headers"]

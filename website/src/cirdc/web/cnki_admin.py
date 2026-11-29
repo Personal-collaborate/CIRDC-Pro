@@ -7,13 +7,17 @@ import json
 import math
 import os
 import re
+import sqlite3
 import stat
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
+import pymysql
 from starlette.concurrency import run_in_threadpool
 from starlette.routing import Route
+
+from . import cnki_acquisition
 
 CHUNK_LIMIT = 8 * 1024 * 1024
 FILE_LIMIT = 512 * 1024 * 1024
@@ -219,6 +223,7 @@ def _coordinator(state):
             'configured': False, 'service': COORDINATOR_SERVICE, 'status': 'offline',
             'paused': False, 'updated_at': None, 'heartbeat_epoch': None, 'leases_active': 0,
             'totals': dict.fromkeys(COORDINATOR_TOTAL_FIELDS, 0), 'nodes': [],
+            'fulltext': cnki_acquisition.queue_counts(None),
         }
 
     totals_raw = raw.get('totals')
@@ -233,6 +238,7 @@ def _coordinator(state):
                 continue
             raw_state = item.get('state')
             raw_shard = item.get('active_shard')
+            task_kind = item.get('active_task_kind')
             last_seen_epoch = item.get('last_seen_epoch')
             nodes.append({
                 'node_id': node_id,
@@ -244,6 +250,9 @@ def _coordinator(state):
                                               and not _ADDRESS_RE.search(raw_shard)) else None,
                 'last_seen_at': _clean_coord_text(item.get('last_seen_at'), limit=64),
                 'last_seen_epoch': _safe_value(last_seen_epoch) if type(last_seen_epoch) in (int, float) else None,
+                'active_task_kind': task_kind if task_kind in ('fulltext_p0', 'metadata_p1') else None,
+                'fulltext_downloaded': _count(item.get('fulltext_downloaded')),
+                'fulltext_failed': _count(item.get('fulltext_failed')),
                 'batches_uploaded': _count(item.get('batches_uploaded')),
                 'records_exported': _count(item.get('records_exported')),
                 'empty_confirmed': _count(item.get('empty_confirmed')),
@@ -263,6 +272,7 @@ def _coordinator(state):
         'totals': {field: _count(totals_raw.get(field)) if isinstance(totals_raw, dict) else 0
                    for field in COORDINATOR_TOTAL_FIELDS},
         'nodes': nodes,
+        'fulltext': cnki_acquisition.queue_counts(raw.get('fulltext')),
     }
 
 
@@ -564,13 +574,71 @@ def _append_chunk(part, state, directory, fd, limit, filename, lane, upload_id, 
 def routes(accounts, response):
     def overview(request):
         cfg = _config()
+        queue = cnki_acquisition.overview(None)
         if cfg is None:
-            return response({'enabled': False, 'reason': 'inbox_dir_not_configured'})
+            return response({'enabled': False, 'reason': 'inbox_dir_not_configured', 'fulltext_queue': queue})
         inbox, state, root = cfg
         heartbeat, jobs = _heartbeat(inbox, state)
         return response({'enabled': True, 'heartbeat': heartbeat, 'recent_jobs': jobs,
-                         'coordinator': _coordinator(state),
+                         'coordinator': _coordinator(state), 'fulltext_queue': queue,
                          'quarantine_errors': _quarantine(inbox), 'shards_summary': _shard_summary(_ledger(root))})
+
+    def fulltext_overview(request):
+        return response({'enabled': True, **cnki_acquisition.overview(None)})
+
+    def submit_fulltext(paper_ids, retry, username):
+        from .cnki import Catalog
+
+        catalog = None
+        for key in ('CIRDC_CNKI_READER_CONFIG', 'CIRDC_CNKI_ADMIN_CONFIG'):
+            name = os.environ.get(key)
+            cfg = _json_object(Path(name).expanduser().resolve()) if name else {}
+            if cfg.get('index_path') or cfg.get('mysql'):
+                try:
+                    catalog = Catalog(cfg)
+                except (ValueError, OSError, RuntimeError):
+                    continue
+                break
+        results = []
+        for paper_id in paper_ids:
+            paper = None
+            if catalog is not None:
+                try:
+                    paper = catalog.paper(paper_id=paper_id)
+                except (OSError, ValueError, RuntimeError, OverflowError, sqlite3.Error, pymysql.MySQLError):
+                    # Metadata is optional for this admin entry point.
+                    catalog = None
+            try:
+                result = cnki_acquisition.ensure_paper(None, paper or {'paper_id': paper_id},
+                                                       origin='admin', retry=retry)
+            except cnki_acquisition.AcquisitionError as exc:
+                result = {'paper_id': str(paper_id), 'state': 'failed', 'error': exc.code}
+            results.append(result)
+            accounts.audit(username, 'cnki_fulltext_ensure', str(paper_id),
+                           f"retry={str(retry).lower()} state={result['state']}")
+        return results
+
+    async def fulltext_ensure(request):
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > 8192:
+                return response({'error': 'request_too_large'}, 413)
+            raw.extend(chunk)
+        try:
+            data = json.loads(raw)
+        except (ValueError, RecursionError):
+            return response({'error': 'invalid_request'}, 422)
+        if (not isinstance(data, dict) or ('paper_id' in data) == ('paper_ids' in data)
+                or type(data.get('retry', False)) is not bool):
+            return response({'error': 'invalid_request'}, 422)
+        ids = [data['paper_id']] if 'paper_id' in data else data['paper_ids']
+        if (not isinstance(ids, list) or not 1 <= len(ids) <= 50
+                or any(type(paper_id) is not int or paper_id <= 0 for paper_id in ids)
+                or len(set(ids)) != len(ids)):
+            return response({'error': 'invalid_paper_ids'}, 422)
+        items = await run_in_threadpool(submit_fulltext, ids, data.get('retry', False),
+                                        request.state.user['username'])
+        return response({'items': items})
 
     def shards(request):
         cfg = _config()
@@ -605,4 +673,6 @@ def routes(accounts, response):
         return response(value, status)
 
     return [Route('/api/admin/cnki/overview', overview), Route('/api/admin/cnki/shards', shards),
-            Route('/api/admin/cnki/inbox/upload', upload, methods=['POST'])]
+            Route('/api/admin/cnki/inbox/upload', upload, methods=['POST']),
+            Route('/api/admin/cnki/fulltext/overview', fulltext_overview),
+            Route('/api/admin/cnki/fulltext/ensure', fulltext_ensure, methods=['POST'])]

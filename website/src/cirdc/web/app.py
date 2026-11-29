@@ -103,7 +103,7 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
             policy = policy or {}
             if agent_request:
                 mcp_request = path == '/api/agent/v1/mcp'
-                policy = {'machine': True, 'write': mcp_request or bool(re.fullmatch(r'/api/agent/v1/papers/[0-9]{1,64}/ensure', path)),
+                policy = {'machine': True, 'write': mcp_request or bool(re.fullmatch(r'/api/agent/v1/(?:cnki/)?papers/[0-9]{1,64}/ensure', path)),
                           'body_limit': 65536 if mcp_request else 4096}
             from .references import enabled as references_enabled
             from .paper_citations import enabled as citations_enabled
@@ -120,6 +120,9 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
             from .maintenance import enabled as maintenance_enabled
             if (interface == 'reader' and request.method == 'POST' and maintenance_enabled(config)
                     and re.fullmatch(r'/api/papers/[0-9]{1,64}/metadata/ensure', path)):
+                policy = {**policy, 'write': True, 'body_limit': 1024}
+            if (interface == 'reader' and request.method == 'POST'
+                    and re.fullmatch(r'/api/cnki/papers/[0-9]{1,64}(?:/resources)?/ensure', path)):
                 policy = {**policy, 'write': True, 'body_limit': 1024}
             if interface == 'reader' and request.method == 'POST' and path == '/api/resources/cnki/archives':
                 policy = {**policy, 'write': True, 'body_limit': 65536}
@@ -398,6 +401,8 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
         cnki_profile = os.environ.get('CIRDC_CNKI_READER_CONFIG')
         cnki_catalog = CnkiCatalog(cnki_profile) if cnki_profile else None
         routes += cnki_routes(cnki_catalog)
+        from .cnki_acquisition import acquisition_routes
+        routes += acquisition_routes(cnki_catalog)
         from .cnki_agent import routes as cnki_agent_routes
         routes += cnki_agent_routes(cnki_catalog)
 
@@ -433,6 +438,18 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
         routes += personal_routes(personal, Archives(personal, lambda: app), response, body)
         from .agent import AgentAPI
         agent_api = AgentAPI(resources, papers, paper, unified=unified_papers)
+        if cnki_catalog is not None:
+            from .agent import answer
+            original_capabilities = agent_api.capabilities
+
+            async def capabilities(request):
+                result = await original_capabilities(request)
+                value = json.loads(result.body)
+                value['sources']['cnki'] = {'enabled': True, 'api_base': '/api/cnki',
+                                            'ensure': True, 'read_only': False}
+                return answer(value, result.status_code)
+
+            agent_api.capabilities = capabilities
         routes += agent_api.routes()
         from .agent_mcp import ResearchMCP, MCP_PATH
         research_mcp = ResearchMCP()

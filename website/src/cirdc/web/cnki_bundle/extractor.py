@@ -262,6 +262,37 @@ def _english_title(cover):
     return None
 
 
+def _page_texts(pages, native_pages, source_format):
+    page_texts = [_clean(v.get("text", "") if isinstance(v, dict) else v) for v in pages]
+    for page in native_pages:
+        if source_format == "HN-A" or page.get("source") != "native_glyphs" or page.get("text_state") != "complete":
+            continue
+        index = page["page"] - 1
+        if index < 0:
+            raise ValueError("invalid_native_page")
+        while len(page_texts) <= index:
+            page_texts.append("")
+        if not PUA.search(page.get("text", "")) and page.get("text"):
+            page_texts[index] = _clean(page["text"])
+    return page_texts
+
+
+def extract_clean_pdf_pages(pages, *, toc=(), native_pages=(), source_format=None):
+    """Return searchable text with one-based physical page addresses."""
+    sections = sorted(((int(entry["page"]), entry["title"]) for entry in toc), key=lambda entry: entry[0])
+    selected = []
+    section_index, title = 0, None
+    for page, raw in enumerate(_page_texts(pages, native_pages, source_format), 1):
+        while section_index < len(sections) and sections[section_index][0] <= page:
+            title = sections[section_index][1]
+            section_index += 1
+        text = _without_page_furniture(raw, references=True).strip()
+        if text and not PUA.search(text):
+            selected.append({"page": page, "section": title if title and not PUA.search(title) else None,
+                             "text": text})
+    return {"schema_version": 1, "pages": selected}
+
+
 def extract_thesis_enrich_patch(pages=None, *, text=None, html=None, toc=(), native_pages=(),
                                source_format=None, appinfo=None, cnki_id=None, paper_id=None):
     """Return a flat Stage-4 patch; raw prose and extraction diagnostics stay out.
@@ -277,17 +308,7 @@ def extract_thesis_enrich_patch(pages=None, *, text=None, html=None, toc=(), nat
         patch["paper_id"] = paper_id
     if pages is None:
         pages = (text if text is not None else _html_text(html or "")).split("\f")
-    page_texts = [_clean(v.get("text", "") if isinstance(v, dict) else v) for v in pages]
-    for page in native_pages:
-        if source_format == "HN-A" or page.get("source") != "native_glyphs" or page.get("text_state") != "complete":
-            continue
-        index = page["page"] - 1
-        if index < 0:
-            raise ValueError("invalid_native_page")
-        while len(page_texts) <= index:
-            page_texts.append("")
-        if not PUA.search(page.get("text", "")) and page.get("text"):
-            page_texts[index] = _clean(page["text"])
+    page_texts = _page_texts(pages, native_pages, source_format)
     first_chapter = next((int(v["page"]) for v in toc if FIRST_CHAPTER.match(_clean(v["title"]))), None)
     front_end = first_chapter - 1 if first_chapter and first_chapter > 1 else min(30, len(page_texts))
     front = "\n\f\n".join(_without_page_furniture(page) for page in page_texts[:front_end])

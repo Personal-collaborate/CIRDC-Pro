@@ -43,6 +43,7 @@ type Quarantine = {
 type CoordinatorNode = {
  node_id: string; label: string; state: string; route_mode?: string | null; route_verified: boolean;
  active_shard?: string | null; last_seen_at?: string | null;
+ active_task_kind?: 'fulltext_p0' | 'metadata_p1' | null;
  batches_uploaded: number; records_exported: number; empty_confirmed: number;
  challenge_reason?: string | null; takeover_available: boolean;
 };
@@ -55,7 +56,19 @@ type CoordinatorStatus = {
  };
  nodes: CoordinatorNode[];
 };
-type Overview = {
+const fulltextLabels = {
+ queued: '等待获取', downloading: '正在获取', staged: '等待转换', converting: '正在转换',
+ ready_total: '已就绪', challenge_paused: '验证挂起', unsupported_drm: '受 DRM 保护',
+ unavailable: '暂不可用', failed: '失败', not_configured: '全文按需获取尚未配置',
+};
+const fulltextCounts = ['queued', 'downloading', 'staged', 'converting', 'ready_total',
+ 'challenge_paused', 'unsupported_drm', 'unavailable', 'failed'] as const;
+type FulltextRequest = {
+ request_id?: string | null; paper_id: string | null; title?: string | null;
+ state: string; error?: string | null; updated_at?: string | null;
+};
+type FulltextQueue = {configured: boolean; counts: Record<typeof fulltextCounts[number], number>; items: FulltextRequest[]};
+type Overview = ({
  enabled: true;
  heartbeat: {
   status: string; updated_at: string | null;
@@ -70,7 +83,7 @@ type Overview = {
   by_group: {group: string; total: number; complete: number}[];
   by_year: {year: number}[];
  };
-} | {enabled: false};
+} | {enabled: false}) & {fulltext_queue?: FulltextQueue};
 type Shard = {
  shard_id: string; db_code: string; year: number; status: string; db_filter_hint: string;
  collected_unique: number; expected_total: number | null; next_range_hint: string;
@@ -105,7 +118,7 @@ function StatusBadge({status}: {status: string}) {
 
 function Card({label, value, detail}: {label: string; value: ReactNode; detail: ReactNode}) {
  return <section className="panel admin-summary">
-  <h3>{t(label)}</h3>
+  <h3>{label}</h3>
   <div className="admin-summary-value">{value}</div>
   <p className="muted">{detail}</p>
  </section>;
@@ -115,16 +128,16 @@ function Summary({value}: {value: Extract<Overview, {enabled: true}>}) {
  const {status, updated_at, inbox, totals} = value.heartbeat;
  const shards = value.shards_summary;
  return <div className="admin-summaries">
-  <Card label="入库服务" value={<StatusBadge status={status}/>}
+  <Card label={t('入库服务')} value={<StatusBadge status={status}/>}
    detail={t('最近心跳 {time}', {time: time(updated_at || undefined)})}/>
-  <Card label="待处理队列" value={fmt(inbox.exports_pending + inbox.files_pending)}
+  <Card label={t('待处理队列')} value={fmt(inbox.exports_pending + inbox.files_pending)}
    detail={t('题录 {exports} · 全文 {files} · 处理中 {processing} · 今日已处理 {today}', {
     exports: fmt(inbox.exports_pending), files: fmt(inbox.files_pending),
     processing: fmt(inbox.processing_count), today: fmt(inbox.processed_today),
    })}/>
-  <Card label="累计入库" value={t('{count} 条题录', {count: fmt(totals.records_ingested)})}
+  <Card label={t('累计入库')} value={t('{count} 条题录', {count: fmt(totals.records_ingested)})}
    detail={t('{count} 份全文', {count: fmt(totals.bundles_built)})}/>
-  <Card label="分片完成" value={fmt(shards.status_counts.complete) + ' / ' + fmt(shards.total)}
+  <Card label={t('分片完成')} value={fmt(shards.status_counts.complete) + ' / ' + fmt(shards.total)}
    detail={shards.by_group.filter(group => group.group !== 'OTHER')
     .map(group => `${group.group} ${fmt(group.complete)}/${fmt(group.total)}`).join(' · ')}/>
  </div>;
@@ -155,7 +168,7 @@ function CoordinatorSection({value}: {value: Extract<Overview, {enabled: true}>}
      </div>)}
     <div className="table-scroll" tabIndex={0} role="region" aria-label={t('多节点采集协调器')}>
      <table>
-      <thead><tr>{['节点', '状态', '路由', '当前分片', '批次 / 记录 / 空片', '挂起 / 接管', '最近心跳']
+      <thead><tr>{['节点', '状态', '路由', '当前任务', '当前分片', '批次 / 记录 / 空片', '挂起 / 接管', '最近心跳']
        .map(label => <th key={label} scope="col">{t(label)}</th>)}</tr></thead>
       <tbody>{coord.nodes.map(node => <tr key={node.node_id}>
        <th scope="row">
@@ -164,6 +177,7 @@ function CoordinatorSection({value}: {value: Extract<Overview, {enabled: true}>}
        </th>
        <td><StatusBadge status={node.state}/></td>
        <td>{node.route_mode || '—'} · {node.route_verified ? t('已验证') : t('未验证')}</td>
+       <td>{node.active_task_kind==='fulltext_p0'?t('全文 P0'):node.active_task_kind==='metadata_p1'?t('题录 P1'):'—'}</td>
        <td>{node.active_shard ? <code>{node.active_shard}</code> : '—'}</td>
        <td>{fmt(node.batches_uploaded)} / {fmt(node.records_exported)} / {fmt(node.empty_confirmed)}</td>
        <td>
@@ -352,11 +366,11 @@ function ShardLedger({overview, revision}: {overview: Extract<Overview, {enabled
  return <section className="panel">
   <h2 id="cnki-ledger-heading">{t('分片台账')}</h2>
   <div className="cnki-filter-bar">
-   <Filter label="学科" value={filters.scope} options={disciplines} change={value => change('scope', value)}/>
-   <Filter label="学位" value={filters.db_code} options={degrees} change={value => change('db_code', value)}/>
-   <Filter label="年份" value={filters.year} options={[[ '', '全部'], ...years.map((year): Option => [String(year), year ? String(year) : '未标年份'])]}
+   <Filter label={t('学科')} value={filters.scope} options={disciplines} change={value => change('scope', value)}/>
+   <Filter label={t('学位')} value={filters.db_code} options={degrees} change={value => change('db_code', value)}/>
+   <Filter label={t('年份')} value={filters.year} options={[[ '', '全部'], ...years.map((year): Option => [String(year), year ? String(year) : '未标年份'])]}
     change={value => change('year', value)}/>
-   <Filter label="状态" value={filters.status} options={statuses} change={value => change('status', value)}/>
+   <Filter label={t('状态')} value={filters.status} options={statuses} change={value => change('status', value)}/>
    <button type="button" className="compact" disabled={!ledger?.enabled || !!error} onClick={download}>
     <Icon name="download"/>{t('下载 JSON')}
    </button>
@@ -392,8 +406,86 @@ function ShardLedger({overview, revision}: {overview: Extract<Overview, {enabled
 
 async function readCsrf(): Promise<string> {
  const session = await api('/api/auth/session');
- if (session.interface !== 'admin' || !session.user || !session.csrf) throw new Error('请重新登录管理端。');
+ if (session.interface !== 'admin' || !session.user || !session.csrf) throw new Error(t('请重新登录管理端。'));
  return session.csrf;
+}
+
+function fulltextState(state: string) {
+ const key = state === 'ready' ? 'ready_total' : state as keyof typeof fulltextLabels;
+ return t(fulltextLabels[key] || state);
+}
+
+function FulltextQueueSection({value, refresh}: {value: FulltextQueue; refresh: () => Promise<void>}) {
+ const [paperId, setPaperId] = useState('');
+ const [selected, setSelected] = useState<string[]>([]);
+ const [busy, setBusy] = useState(false);
+ const [receipts, setReceipts] = useState<FulltextRequest[]>([]);
+ const [error, setError] = useState('');
+ const inputId = useId();
+ const titleId = useId();
+ const available = new Set(value.items.map(item => item.paper_id));
+ const batch = selected.filter(id => available.has(id));
+ const validId = (id: string | null) => !!id && /^[1-9][0-9]*$/.test(id) && Number.isSafeInteger(Number(id));
+ async function submit(ids: string[], retry: boolean) {
+  if (busy || !ids.length || !ids.every(validId)) return;
+  setBusy(true); setError(''); setReceipts([]);
+  try {
+   const csrf = await readCsrf();
+   const result = await fetch(base + '/fulltext/ensure', {
+    method: 'POST', credentials: 'same-origin',
+    headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf},
+    body: JSON.stringify({...(ids.length === 1 ? {paper_id: Number(ids[0])} : {paper_ids: ids.map(Number)}), retry}),
+   });
+   if (!result.ok) throw Error(t('全文请求提交失败'));
+   const reply: {items: FulltextRequest[]} = await result.json();
+   setReceipts(reply.items);
+   setSelected([]);
+   await refresh();
+  } catch (problem) {
+   setError((problem as Error).message);
+  } finally {
+   setBusy(false);
+  }
+ }
+ return <section className="panel">
+  <h2 id={titleId}>{t('全文按需队列')}</h2>
+  {value.configured
+   ? <p className="muted">{fulltextCounts.map(key => t(fulltextLabels[key]) + ' ' + fmt(value.counts[key])).join(' · ')}</p>
+   : <p className="muted" role="status">{t('全文队列暂不可用')}</p>}
+  <form className="actions" onSubmit={event => {event.preventDefault(); void submit([paperId.trim()], false);}}>
+   <label htmlFor={inputId}>{t('论文 ID')}</label>
+   <input id={inputId} inputMode="numeric" value={paperId} onChange={event => setPaperId(event.target.value)}/>
+   <button type="submit" className="compact" disabled={busy || !value.configured || !validId(paperId.trim())}>{t('触发获取')}</button>
+   <button type="button" className="compact" disabled={busy || !value.configured || !batch.length}
+    onClick={() => void submit(batch, true)}>{t('批量重试')}</button>
+  </form>
+  <div role="status" aria-live="polite">{receipts.map(item =>
+   <div key={item.paper_id}>{item.paper_id} · {fulltextState(item.state)}{item.error ? ' · ' + item.error : ''}</div>)}</div>
+  {error && <p role="alert" className="error">{t(error)}</p>}
+  {!!value.items.length && <div className="table-scroll" tabIndex={0} role="region" aria-labelledby={titleId}>
+   <table aria-labelledby={titleId}>
+    <thead><tr>
+     <th scope="col">{t('选择')}</th><th scope="col">{t('论文 ID')}</th><th scope="col">{t('状态')}</th>
+     <th scope="col">{t('更新时间')}</th><th scope="col">{t('操作')}</th>
+    </tr></thead>
+    <tbody>{value.items.map((item, index) => {
+     const id = item.paper_id;
+     return <tr key={item.request_id || index}>
+      <td>{id && validId(id) && <input type="checkbox" aria-label={t('选择论文 {id}', {id})}
+       checked={selected.includes(id)} disabled={busy} onChange={event => {
+        const checked = event.target.checked;
+        setSelected(previous => checked ? [...new Set([...previous, id])] : previous.filter(value => value !== id));
+       }}/>}</td>
+      <th scope="row">{id || '—'}{item.title && <div className="muted">{item.title}</div>}</th>
+      <td>{fulltextState(item.state)}{item.error && <div className="muted">{item.error}</div>}</td>
+      <td>{time(item.updated_at || undefined)}</td>
+      <td>{id && validId(id) && <button type="button" className="compact" disabled={busy}
+       aria-label={t('重试论文 {id}', {id})} onClick={() => void submit([id], true)}>{t('重试')}</button>}</td>
+     </tr>;
+    })}</tbody>
+   </table>
+  </div>}
+ </section>;
 }
 
 async function postChunk(file: File, id: string, index: number, total: number, csrf: string) {
@@ -450,7 +542,7 @@ export default function CnkiAdminDesk() {
 
  useEffect(() => { void refresh(); }, [refresh]);
  const polling = uploads.some(upload => ['waiting', 'uploading', 'queued'].includes(upload.state));
- const refreshInterval = polling ? 3000 : overview?.enabled ? 10000 : null;
+ const refreshInterval = polling ? 3000 : overview ? 10000 : null;
  useEffect(() => {
   if (refreshInterval === null) return;
   const timer = setInterval(() => { if (!document.hidden) void refresh(); }, refreshInterval);
@@ -518,9 +610,9 @@ export default function CnkiAdminDesk() {
   {error && <div className="error-box" role="alert">{t(error)}</div>}
   {!overview && !error && <p className="muted" role="status">{t('正在读取…')}</p>}
   {overview?.enabled === false && <p className="notice" role="status">{t('知网管理投递目录尚未配置。')}</p>}
+  {overview?.enabled && <><Summary value={overview}/><CoordinatorSection value={overview}/></>}
+  {overview?.fulltext_queue && <FulltextQueueSection value={overview.fulltext_queue} refresh={refresh}/>}
   {overview?.enabled && <>
-   <Summary value={overview}/>
-   <CoordinatorSection value={overview}/>
    <section className="panel">
     <h2>{t('投递文件')}</h2>
     <div className={'cnki-dropzone' + (dragging ? ' is-dragging' : '')}

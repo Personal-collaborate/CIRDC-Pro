@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "name": "cirdc-research",
-  "version": "1.4.0",
-  "released": "2026-11-27",
+  "version": "1.5.0",
+  "released": "2026-11-29",
   "notes": {
-    "zh": "新增可配置知网硕博联合检索、题录、参考文献、导师谱系与版本固定的缓存正文只读访问。保留 IEEE/arXiv 接口与采集边界。",
-    "en": "Add optional CNKI thesis search, metadata, references, advisor lineage and version-pinned cached reading. Preserve IEEE/arXiv contracts and acquisition boundaries."
+    "zh": "支持知网全文按需获取与进度查询，并可分页读取已缓存矢量 PDF 的文本。",
+    "en": "Request CNKI full text on demand, check acquisition progress, and read cached vector PDF text in version-pinned pages."
   },
   "compatibility": {
     "api_major": 1,
@@ -14,28 +14,28 @@
   },
   "files": {
     "SKILL.md": {
-      "sha256": "3799be5faea328b6bec54c2dfcf7c2189725c135bacb015dec15b0a4fd99c621",
-      "bytes": 11267
+      "sha256": "34ba230c23bac161b376c230c378e35bbf3494f41c57ae992e40eca253a35172",
+      "bytes": 11846
     },
     "agents/openai.yaml": {
       "sha256": "2fb0925cb1815f207c3f695a97a0fa09d977a067aa86afd45216e2070288bf22",
       "bytes": 248
     },
     "references/api.md": {
-      "sha256": "c16b38ca2a346b95bfdfce684c90e94dcc34ce7e63b855c759ce11330adfd7b5",
-      "bytes": 24872
+      "sha256": "d1ef0d6589b98949d245b1eeb7ae452418fd860130b8dcb19894b68c2b5a7645",
+      "bytes": 25470
     },
     "references/arxiv.md": {
       "sha256": "f92bfe3ab44ad8c9d5ae16f27c91c835ac5f20ea3667291d9d988de03374e9f6",
       "bytes": 6301
     },
     "references/cnki.md": {
-      "sha256": "93c2db3d91d1294d287c86a9139b8b8f72dc1a2c79b89e1a13267aaa597ade00",
-      "bytes": 2911
+      "sha256": "8fbfac3b0ed8bf4ac9e16136e59cc7c604842e15c0cb5da3e4ed22dd0ae947e2",
+      "bytes": 3878
     },
     "scripts/cirdc_client.py": {
-      "sha256": "314ef9364a117e7600fd31631ae80e086d0ff822ff5155de7e0909988d7d1c4c",
-      "bytes": 26141
+      "sha256": "bbee88dd0ed8e879aff996214dc327f1d5cfdc2cf4eae27213ea853c7b9b3f0e",
+      "bytes": 28070
     },
     "scripts/install_skill.py": {
       "sha256": "f17fb37d70b7e7fe2e8087d84534ab11393ef6ee45c1f0c6d9eba0b4e09a2fc4",
@@ -43,6 +43,36 @@
     }
   },
   "legacy_files": [
+    {
+      "SKILL.md": {
+        "sha256": "3799be5faea328b6bec54c2dfcf7c2189725c135bacb015dec15b0a4fd99c621",
+        "bytes": 11267
+      },
+      "agents/openai.yaml": {
+        "sha256": "2fb0925cb1815f207c3f695a97a0fa09d977a067aa86afd45216e2070288bf22",
+        "bytes": 248
+      },
+      "references/api.md": {
+        "sha256": "c16b38ca2a346b95bfdfce684c90e94dcc34ce7e63b855c759ce11330adfd7b5",
+        "bytes": 24872
+      },
+      "references/arxiv.md": {
+        "sha256": "f92bfe3ab44ad8c9d5ae16f27c91c835ac5f20ea3667291d9d988de03374e9f6",
+        "bytes": 6301
+      },
+      "references/cnki.md": {
+        "sha256": "93c2db3d91d1294d287c86a9139b8b8f72dc1a2c79b89e1a13267aaa597ade00",
+        "bytes": 2911
+      },
+      "scripts/cirdc_client.py": {
+        "sha256": "314ef9364a117e7600fd31631ae80e086d0ff822ff5155de7e0909988d7d1c4c",
+        "bytes": 26141
+      },
+      "scripts/install_skill.py": {
+        "sha256": "f17fb37d70b7e7fe2e8087d84534ab11393ef6ee45c1f0c6d9eba0b4e09a2fc4",
+        "bytes": 25680
+      }
+    },
     {
       "SKILL.md": {
         "sha256": "b87473a39968acdb7262897e98745d6701e7a25863ae1d79966849edf77f3eab",
@@ -114,5 +144,5 @@
       }
     }
   ],
-  "release_notes": "新增可配置知网硕博联合检索、题录、参考文献、导师谱系与版本固定的缓存正文只读访问。保留 IEEE/arXiv 接口与采集边界。"
+  "release_notes": "支持知网全文按需获取与进度查询，并可分页读取已缓存矢量 PDF 的文本。"
 }

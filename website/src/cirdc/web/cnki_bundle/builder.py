@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .converter import convert_file, file_sha256, validate_pdf
-from .extractor import extract_pdf_page_text, extract_thesis_enrich_patch
+from .extractor import extract_clean_pdf_pages, extract_pdf_page_text, extract_thesis_enrich_patch
 from .inspector import MAX_INPUT, UnsupportedSource, inspect_file
 from .mineru import MinerUError, fetch_output, read_output
 from .rendering import render_blocks
@@ -141,12 +141,16 @@ def build_bundle(source, raw_root, paper, *, converter_config=None, mineru_outpu
                 parse_info["input_digest"] = hashlib.sha256(json.dumps(
                     _tree_hashes(input_root), sort_keys=True).encode()).hexdigest()
             provenance = conversion["converter_version"] + ":" + BUNDLE_VERSION + ":pymupdf-" + fitz.VersionBind
-            if parse_info:
-                provenance += ":" + parse_info["input_digest"]
-            else:
-                provenance += ":pdf-only"
-            render_id = hashlib.sha256((conversion["sha256"] + provenance).encode()).hexdigest()[:32]
+            provenance += ":" + parse_info["input_digest"] if parse_info else ":pdf-only"
             previous_renders = old.get("renders", {}) if old else {}
+            legacy_id = hashlib.sha256((conversion["sha256"] + provenance).encode()).hexdigest()[:32]
+            # Reuse existing MinerU renders byte-for-byte. New artifacts get a
+            # distinct immutable ID, including when rebuilding a legacy PDF-only bundle.
+            if blocks is not None and legacy_id in previous_renders:
+                render_id = legacy_id
+            else:
+                provenance += ":vector-pages-v1"
+                render_id = hashlib.sha256((conversion["sha256"] + provenance).encode()).hexdigest()[:32]
             if render_id in previous_renders:
                 if _tree_hashes(target / "derived" / render_id) != previous_renders[render_id]:
                     raise ValueError("bundle_render_corrupt")
@@ -193,6 +197,8 @@ def build_bundle(source, raw_root, paper, *, converter_config=None, mineru_outpu
                 (derived / "content.html").write_text(body, encoding="utf-8")
                 _json(derived / "document.json", document)
                 _json(derived / "enrich_patch.json", patch)
+                _json(derived / "pdf_pages.json", extract_clean_pdf_pages(
+                    pdf_pages, toc=native_toc, native_pages=probe["native_pages"], source_format=probe["format"]))
                 renders = dict(previous_renders, **{render_id: _tree_hashes(derived)})
                 manifest = {"schema_version": 1, "cnki_id": cnki_id, "paper_id": paper_id, "db_code": db_code,
                             "item_key": safe_item_key(item_key), "source_format": probe["format"],
@@ -210,7 +216,7 @@ def build_bundle(source, raw_root, paper, *, converter_config=None, mineru_outpu
                 if not render_target.exists():
                     os.replace(stage / "derived" / render_id, render_target)
                 os.replace(stage / "manifest.json", target / "manifest.json")
-        if fulltext_sqlite_path and manifest["reading_state"] == "ready" and paper_id is not None:
+        if fulltext_sqlite_path and paper_id is not None:
             from ..cnki_fulltext import index_bundle
             index_bundle(fulltext_sqlite_path, target, paper_id=paper_id)
     return {"bundle": str(target), "manifest": manifest,

@@ -78,3 +78,8 @@ button.cnki-badge.is-topic:is(:hover,:focus-visible){border-color:var(--accent,v
 #cnki-school-guide-dialog .venue-guide-table th[scope=row]{background:transparent;text-align:start}
 #cnki-school-guide-dialog .cnki-guide-track-table{min-width:0}
 #cnki-school-guide-dialog h4{margin-block-start:12px}
+
+.cnki-acquisition-status:not(:empty), .cnki-pdf-jump {
+  margin-block: .5rem 0;
+  color: var(--muted);
+}

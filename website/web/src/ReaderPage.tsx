@@ -62,14 +62,15 @@ function PassageHits({paper,query,terms,remember}:{paper:CnkiRow;query:string;te
  return <div className="passage-hits"><ol>{items.map(hit=>{
   const link=new URLSearchParams(params);
   link.set('passage',String(hit.ordinal));link.set('v',hit.version);
-  const href=path+'?'+link+'#'+encodeURIComponent(hit.section_id||'reader');
+  const pdfPage=!paper.resources?.reading_ready&&cnkiPdfReady(paper)?/^page=(\d+)$/.exec(hit.section_id||'')?.[1]:undefined;
+  const href=path+'?'+link+(pdfPage?'#pdf-reader&page='+pdfPage:'#'+encodeURIComponent(hit.section_id||'reader'));
   // The API reports Unicode character offsets. JS slices use UTF-16 code units.
   const chars=Array.from(hit.excerpt.text);
   const highlights=hit.excerpt.highlights.map(range=>range.map(n=>chars.slice(0,n).join('').length) as [number,number]);
   return <li key={hit.ordinal} className={'passage-hit match-'+hit.match}>
    <div className="passage-hit-meta"><span className="passage-section">{hit.section||t('正文')}</span><span className="passage-match">{t('词项')}</span></div>
    <p className="passage-text"><Highlighted value={{text:hit.excerpt.text,highlights}}/></p>
-   <a className="passage-open" href={href} onClick={remember}><Icon name="book"/>{t('在正文中定位')}</a>
+   <a className="passage-open" href={href} onClick={remember}><Icon name="book"/>{pdfPage?t('在 PDF 第 {page} 页定位',{page:pdfPage}):t('在正文中定位')}</a>
   </li>;
  })}</ol>
  {error&&<p className="error" role="alert">{t(error)}</p>}

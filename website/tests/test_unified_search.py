@@ -274,7 +274,7 @@ def test_offline_demo_unified_search_endpoint(tmp_path):
 def test_skill_manifest_checksums_match_disk():
     skill_dir = SITE / '.agents/skills/cirdc-research'
     manifest = json.loads((skill_dir / 'version.json').read_text())
-    assert manifest['version'] == '1.4.0'
+    assert manifest['version'] == '1.5.0'
     for name, info in manifest['files'].items():
         raw = (skill_dir / name).read_bytes()
         assert hashlib.sha256(raw).hexdigest() == info['sha256'], name

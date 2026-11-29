@@ -66,6 +66,8 @@ def test_sync_cli_replacement_and_cleanup(library, tmp_path):
     assert ft.sync(profile)["removed"] == 1
     m = json.loads((first / "manifest.json").read_text())
     m.update(reading_state="failed", resources={})
+    version = m["active_render_id"]
+    (first / "derived" / version / "pdf_pages.json").unlink()
     (first / "manifest.json").write_text(json.dumps(m))
     result = ft.sync(profile)
     assert (result["removed"], result["documents"], result["passages"]) == (1, 0, 0)
@@ -211,3 +213,103 @@ def test_body_native_filters_and_metric_sort(library):
     assert result["total"] == 1 and result["items"][0]["paper_id"] == "1"
     assert result["items"][0]["ic_tracks"][0] == {"key": "rf_mmwave", "is_primary": True}
     assert search(**{**options, "ic_tracks": "memory"})["total"] == 0
+
+
+def test_pdf_only_bundle_index_agent_pagination_and_legacy_fallback(reading, tmp_path, monkeypatch):
+    import hashlib
+    import pymupdf as fitz
+
+    from cirdc.web import cnki_agent
+    from cirdc.web.cnki_bundle import builder
+
+    catalog, _, target, html_version = reading
+    source = tmp_path / 'p.pdf'
+    db_path = ft.fulltext_path(catalog.config)
+    html_render = (target / 'derived' / html_version / 'content.html').read_bytes()
+    monkeypatch.setattr(builder, 'fetch_output', lambda *_: pytest.fail('PDF-only build called MinerU'))
+    identity = {'cnki_id': 'CDFD:' + target.name, 'paper_id': 1}
+    result = build_bundle(source, catalog.config['raw_root'], identity, fulltext_sqlite_path=db_path)
+    manifest = result['manifest']
+    version = manifest['active_render_id']
+    derived = target / 'derived' / version
+    data = (derived / 'pdf_pages.json').read_bytes()
+    pages = json.loads(data)['pages']
+    assert manifest['reading_state'] == 'not_configured'
+    assert hashlib.sha256(data).hexdigest() == manifest['renders'][version]['pdf_pages.json']
+    assert [entry['section'] for entry in pages] == [None, 'Introduction', 'Introduction']
+    assert (derived / 'enrich_patch.json').is_file()
+    assert (target / 'derived' / html_version / 'content.html').read_bytes() == html_render
+    assert ft.sync(catalog.config)['unchanged'] == 1
+
+    content = '/api/cnki/papers/1/content'
+    with TestClient(Starlette(routes=cnki.routes(catalog) + cnki_agent.routes(catalog))) as client:
+        hit = client.get('/api/cnki/papers', params={'field': 'body', 'q': 'Synthetic PDF'}).json()['items'][0]
+        assert hit['resources']['reading_ready'] is False
+        assert [(p['kind'], p['section_id'], p['version']) for p in hit['passages']] == [
+            ('pdf_page', 'page=1', version), ('pdf_page', 'page=2', version), ('pdf_page', 'page=3', version),
+        ]
+        old = client.get(content, params={'version': html_version}).json()
+        assert old['version'] == html_version and 'formula' in old['content']
+        test_pages = {'schema_version': 1, 'pages': [
+            {'page': 2, 'section': 'Introduction <heading>',
+             'text': ('vector test <script> & ' * 80).strip()},
+            {'page': 3, 'section': None, 'text': 'Final thesis page.'},
+        ]}
+        _rehash(target, version, 'pdf_pages.json', json.dumps(test_pages).encode())
+        first = client.get(content, params={'limit': 1000, 'format': 'html'}).json()
+        assert first['document_source'] == 'cnki_pdf_text' and first['next_cursor']
+        assert first['citation'] == {'paper_id': '1', 'cnki_id': identity['cnki_id'],
+                                     'paper_url': '/cnki/papers/1', 'version': version}
+        later = client.get(content, params={'cursor': first['next_cursor'], 'format': 'html'}).json()
+        assert later['version'] == version and later['offset'] > first['offset']
+        assert {block['section_id'] for block in first['blocks'] + later['blocks']} == {'page-2', 'page-3'}
+        rendered = first['content'] + later['content']
+        assert '<script>' not in rendered and '&lt;script&gt;' in rendered
+
+        # A changed artifact fails its digest check before the PDF fallback.
+        (derived / 'pdf_pages.json').write_text('{}')
+        assert client.get(content).status_code == 409
+        (derived / 'pdf_pages.json').unlink()
+        on_disk = json.loads((target / 'manifest.json').read_text())
+        del on_disk['renders'][version]['pdf_pages.json']
+        (target / 'manifest.json').write_text(json.dumps(on_disk))
+        before = {p: p.read_bytes() for p in derived.iterdir() if p.is_file()}
+        legacy = client.get(content).json()
+        assert legacy['document_source'] == 'cnki_pdf_text' and 'Synthetic PDF' in legacy['content']
+        assert {p: p.read_bytes() for p in derived.iterdir() if p.is_file()} == before
+
+    scan = tmp_path / 'scan.pdf'
+    with fitz.open() as pdf:
+        pdf.new_page().draw_rect(fitz.Rect(20, 20, 80, 80), fill=(0, 0, 0))
+        pdf.save(scan)
+    scan_bundle = build_bundle(scan, catalog.config['raw_root'], {'cnki_id': 'CMFD:1023718402.nh', 'paper_id': 2},
+                               fulltext_sqlite_path=db_path)
+    scan_version = scan_bundle['manifest']['active_render_id']
+    scan_pages = Path(scan_bundle['bundle']) / 'derived' / scan_version / 'pdf_pages.json'
+    assert json.loads(scan_pages.read_text()) == {'schema_version': 1, 'pages': []}
+    assert ft.paper_passages(catalog.config, 2, q='thesis')['state'] == 'not_indexed'
+    with TestClient(Starlette(routes=cnki_agent.routes(catalog))) as client:
+        response = client.get('/api/cnki/papers/2/content')
+        assert response.status_code == 409 and response.json()['error'] == 'content_not_ready'
+
+
+def test_pdf_cleaning_preserves_physical_pages_and_native_overlay():
+    from cirdc.web.cnki_bundle.extractor import extract_clean_pdf_pages
+
+    raw = ['某大学博士学位论文\n 1\n\nText one.\n—— 1 ——', 'Broken \ue004 page', ' \n',
+           'Another page\nFirst\nSecond\n123\nThird\nFourth\nFifth\n VI']
+    native = [{'page': 2, 'source': 'native_glyphs', 'text_state': 'complete', 'text': 'Native body.\n2'},
+              {'page': 3, 'source': 'native_glyphs', 'text_state': 'partial', 'text': 'Incomplete'},
+              {'page': 4, 'source': 'native_glyphs', 'text_state': 'complete', 'text': 'Bad \ue000 glyph'}]
+    toc = [{'page': 2, 'title': 'Chapter'}, {'page': 2, 'title': 'Section'}]
+    result = extract_clean_pdf_pages(raw, toc=toc, native_pages=native, source_format='HN-B')
+    assert [(p['page'], p['section']) for p in result['pages']] == [(1, None), (2, 'Section'), (4, 'Section')]
+    assert result['pages'][0]['text'] == 'Text one.'
+    assert result['pages'][1]['text'] == 'Native body.'
+    assert '\n123\n' in result['pages'][2]['text'] and not result['pages'][2]['text'].endswith('VI')
+    hna = extract_clean_pdf_pages(raw, toc=toc, native_pages=native, source_format='HN-A')
+    assert [p['page'] for p in hna['pages']] == [1, 4]
+    rows = ft.extract_pdf_page_passages({'pages': [{'page': 5, 'text': 'One paragraph.\n\nSecond paragraph.'}]})
+    assert [(r['ordinal'], r['section'], r['section_id'], r['text']) for r in rows] == [
+        (0, '第 5 页', 'page=5', 'One paragraph.'), (1, '第 5 页', 'page=5', 'Second paragraph.'),
+    ]

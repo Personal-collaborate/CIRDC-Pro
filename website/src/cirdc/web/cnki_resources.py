@@ -276,6 +276,46 @@ class LocalBundleProvider:
         public["body_url"] = base + "/body?version=" + selected
         return {"state": "ready", "document": public}
 
+    def pdf_pages(self, paper, version=None):
+        prefix, manifest = self._bundle(paper)
+        if manifest is None:
+            return None
+        directory, selected, hashes, doc = self._render(prefix, manifest, version)
+        from .cnki_bundle.extractor import PUA, extract_clean_pdf_pages, extract_pdf_page_text
+
+        if "pdf_pages.json" in hashes:
+            data = self._bytes(directory / "pdf_pages.json", 32 * 1024**2)
+            self._digest(data, hashes["pdf_pages.json"])
+            try:
+                parsed = json.loads(data)
+                if (not isinstance(parsed, dict) or parsed.get("schema_version") != 1
+                        or not isinstance(parsed.get("pages"), list)):
+                    raise ValueError("invalid_pages")
+                pages = parsed["pages"]
+                for entry in pages:
+                    if (not isinstance(entry, dict) or type(entry.get("page")) is not int or entry["page"] < 1
+                            or entry.get("section") is not None and not isinstance(entry["section"], str)
+                            or not isinstance(entry.get("text"), str) or not entry["text"].strip()
+                            or PUA.search(entry["text"])):
+                        raise ValueError("invalid_page")
+            except (ValueError, RecursionError) as exc:
+                raise ResourceError("invalid_pdf_pages") from exc
+        elif manifest.get("resources", {}).get("pdf", {}).get("state") == "ready":
+            try:
+                import pymupdf as fitz
+            except ImportError as exc:
+                raise ResourceError("cnki_pdf_text_unavailable") from exc
+            cm, stream, _ = self._pdf_stream(prefix, manifest, verify_hash=True)
+            try:
+                with fitz.open(stream=stream.read(), filetype="pdf") as pdf:
+                    pages = extract_clean_pdf_pages(
+                        (extract_pdf_page_text(page) for page in pdf), toc=doc.get("toc", ()))["pages"]
+            finally:
+                cm.__exit__(None, None, None)
+        else:
+            return None
+        return {"version": selected, "toc": doc.get("toc", []), "pages": pages} if pages else None
+
     def _ready_render(self, paper, version):
         if not isinstance(version, str) or not VERSION.fullmatch(version):
             raise ResourceError("invalid_document_version", 422)
@@ -588,6 +628,11 @@ def resource_routes(catalog, provider):
         except OSError:
             return JSONResponse({"error": "cnki_resource_unavailable"}, status_code=503, headers=BASE_HEADERS)
 
+    def resources(paper):
+        from .cnki_acquisition import acquisition_status
+        value = provider.summary(paper)
+        return {**value, "acquisition": acquisition_status(catalog.config, paper["paper_id"], value)}
+
     async def endpoint(request):
         cm = None
         try:
@@ -598,7 +643,7 @@ def resource_routes(catalog, provider):
             version = request.query_params.get("version")
             headers = dict(BASE_HEADERS)
             if action == "resources":
-                return JSONResponse(await run_in_threadpool(provider.summary, paper), headers=headers)
+                return JSONResponse(await run_in_threadpool(resources, paper), headers=headers)
             if action == "document":
                 return JSONResponse(await run_in_threadpool(provider.document, paper, version), headers=headers)
             if "/assets/" in request.url.path:

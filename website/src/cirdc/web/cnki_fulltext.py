@@ -24,6 +24,7 @@ from .cnki import (
     _parse_query,
     _tokenize,
 )
+from .cnki_bundle.extractor import PUA
 from .fulltext import fingerprint, now
 from .fulltext import passages as extract_passages
 from .query import excerpt, merge
@@ -125,7 +126,29 @@ def _unchanged(db, paper_id, cnki_id, version):
 def index_paper(db, *, paper_id, cnki_id, render_version, html, force=False):
     if not force and (previous := _unchanged(db, paper_id, cnki_id, render_version)):
         return previous
-    rows = extract_passages(html)
+    return _index_passages(db, paper_id, cnki_id, render_version, extract_passages(html))
+
+
+def extract_pdf_page_passages(pdf_pages_doc):
+    rows = []
+    for entry in pdf_pages_doc["pages"]:
+        page = entry["page"]
+        for text in re.split(r"\n\s*\n", entry["text"]):
+            text = text.strip()
+            if text and not PUA.search(text):
+                rows.append({"ordinal": len(rows), "kind": "pdf_page", "section": entry.get("section") or f"第 {page} 页",
+                             "section_id": f"page={page}", "text": text})
+    return rows
+
+
+def index_pdf_pages(db, *, paper_id, cnki_id, render_version, pdf_pages_doc, force=False):
+    if not force and (previous := _unchanged(db, paper_id, cnki_id, render_version)):
+        return previous
+    rows = extract_pdf_page_passages(pdf_pages_doc)
+    return _index_passages(db, paper_id, cnki_id, render_version, rows) if rows else None
+
+
+def _index_passages(db, paper_id, cnki_id, render_version, rows):
     with db:
         db.execute("DELETE FROM passages WHERE paper_id=?", (paper_id,))
         db.executemany("INSERT INTO passages(paper_id,ordinal,kind,section,section_id,text,fts_text) VALUES(?,?,?,?,?,?,?)",
@@ -140,12 +163,12 @@ def index_paper(db, *, paper_id, cnki_id, render_version, html, force=False):
 
 def _index_manifest(db, target, manifest, paper_id, force=False):
     version = manifest.get("active_render_id")
-    if (not paper_id or not version or
-            "ready" not in (manifest.get("reading_state"), manifest.get("resources", {}).get("document", {}).get("state"))):
+    if not paper_id or not version:
         return None
     if not isinstance(version, str) or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", version):
         raise ValueError("invalid_render_version")
-    path = target / "derived" / version / "content.html"
+    html_ready = "ready" in (manifest.get("reading_state"), manifest.get("resources", {}).get("document", {}).get("state"))
+    path = target / "derived" / version / ("content.html" if html_ready else "pdf_pages.json")
     if not path.resolve().is_relative_to(target.resolve()):
         raise ValueError("bundle_path_escape")
     paper_id = int(paper_id)
@@ -155,6 +178,12 @@ def _index_manifest(db, target, manifest, paper_id, force=False):
         # Render directories are immutable. A sync of an unchanged library reads only manifests.
         if not force and (previous := _unchanged(db, paper_id, manifest["cnki_id"], version)):
             return previous
+        if not html_ready:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if data.get("pages"):
+                return index_pdf_pages(db, paper_id=paper_id, cnki_id=manifest["cnki_id"],
+                                       render_version=version, pdf_pages_doc=data, force=True)
+            return None
         html = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
@@ -178,6 +207,9 @@ def index_bundle(fulltext_sqlite_path, target, *, paper_id):
         manifest = json.loads((target / "manifest.json").read_text(encoding="utf-8"))
         result = _index_manifest(db, target, manifest, paper_id)
         with db:
+            if result is None:
+                db.execute("DELETE FROM passages WHERE paper_id=?", (paper_id,))
+                db.execute("DELETE FROM documents WHERE paper_id=?", (paper_id,))
             _save_status(db)
         return result
 

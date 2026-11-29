@@ -96,9 +96,19 @@ people at different universities.
 
 Inspect `get_cnki_resources` / `cnki-resources`, then read cached text using
 `read_cnki_content` / `cnki-read`. Follow `next_cursor` with its pinned `version`,
-and cite `cnki_id`, `paper_id`, version and section. File readiness and reading
-readiness are independent. All CNKI tools are read-only: missing text stays
-missing; no ensure, conversion, download queue or CAPTCHA bypass is provided.
+and cite `cnki_id`, `paper_id`, version and section. A ready PDF can provide
+paginated vector text (`document_source=cnki_pdf_text`) even when
+`reading_ready=false`. Cite its physical page. Scans without usable text return
+`content_not_ready`.
+
+When the user explicitly requests a missing CNKI full text and
+`capabilities.sources.cnki.ensure` is true, use `ensure_cnki_resources` /
+`cnki-ensure` for that paper. Poll the saved `request_id` with
+`get_cnki_request` / `cnki-status` at the returned `retry_after` interval
+while acquisition is active. When `ready`, inspect resources again and read
+the available PDF or text. Report verification pauses, DRM and source
+unavailability as returned. Use `retry=true` only for an explicitly requested
+retry. Metadata, search and reading calls submit no acquisition work.
 See [CNKI access and examples](references/cnki.md).
 
 ## IEEE workflow (existing clients remain compatible)

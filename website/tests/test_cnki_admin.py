@@ -228,7 +228,7 @@ def test_overview_defaults_when_coordinator_snapshot_is_unavailable(admin, confi
         'paused': False, 'updated_at': None, 'heartbeat_epoch': None, 'leases_active': 0,
         'totals': {'batches_received': 0, 'records_received': 0, 'empty_shards_confirmed': 0,
                    'split_shards_reported': 0, 'challenge_pauses': 0},
-        'nodes': [],
+        'nodes': [], 'fulltext': dict.fromkeys(cnki_admin.cnki_acquisition.COUNT_FIELDS, 0),
     }
     if content is None:
         assert not state.exists()
@@ -244,9 +244,11 @@ def test_overview_reads_current_three_node_coordinator_snapshot(admin, configure
         'service': 'cirdc-cnki-coordinator.service', 'status': 'active', 'paused': False,
         'updated_at': '2026-11-28T08:20:00Z', 'heartbeat_epoch': 1795854000.0,
         'leases_active': 2, 'totals': totals,
+        'fulltext': {**dict.fromkeys(cnki_admin.cnki_acquisition.COUNT_FIELDS, 0), 'queued': 2, 'ready_total': 3},
         'nodes': [
             {'node_id': 'fixture-campus', 'label': 'Campus network', 'state': 'working',
              'route_mode': 'direct_campus', 'route_verified': True, 'active_shard': 'CDFD/CLC/TN43/2025',
+             'active_task_kind': 'fulltext_p0', 'fulltext_downloaded': 3, 'fulltext_failed': 1,
              'last_seen_at': '2026-11-28T08:19:58Z', 'last_seen_epoch': 1795853998.0,
              'batches_uploaded': 8, 'records_exported': 1840, 'empty_confirmed': 4,
              'challenge_reason': None, 'takeover_available': False},
@@ -266,7 +268,7 @@ def test_overview_reads_current_three_node_coordinator_snapshot(admin, configure
     campus, macmini, desktop = coordinator['nodes']
     assert campus == value['nodes'][0]
     assert macmini['node_id'] == macmini['label'] == 'fixture-mac'
-    assert macmini['state'] == 'idle'
+    assert macmini['state'] == 'idle' and macmini['active_task_kind'] is None
     assert all(desktop[key] == expected for key, expected in value['nodes'][2].items())
     assert (snapshot.read_bytes(), snapshot.stat().st_mtime_ns) == original
 

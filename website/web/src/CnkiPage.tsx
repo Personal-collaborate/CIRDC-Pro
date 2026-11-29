@@ -1,5 +1,5 @@
 import {lazy,Suspense,useCallback,useEffect,useMemo,useRef,useState} from 'react';
-import {api} from './api';
+import {api,ApiError} from './api';
 import CnkiNativeBadges from './CnkiNativeBadges';
 import CnkiMetadataTable from './CnkiMetadataTable';
 import CnkiTrackBadges from './CnkiTrackBadges';
@@ -27,6 +27,37 @@ const documentFetcher=async(path:string)=>cnkiDocumentResponse(await api(path));
 
 const CitationDialog=lazy(()=>import('./CitationDialog'));
 
+type Acquisition={
+ state:string;
+ request_id?:string|null;
+ retry_after?:number|null;
+ retry_after_seconds?:number|null;
+ next_action?:string|null;
+ queue_position?:number|null;
+ monitor?:boolean;
+};
+const activeAcquisition=new Set(['queued','downloading','staged','converting']);
+function acquisitionLabel(state:string){
+ switch(state){
+  case 'queued':return t('全文等待获取');
+  case 'downloading':return t('正在获取全文');
+  case 'staged':return t('全文已接收，等待转换');
+  case 'converting':return t('正在转换全文');
+  case 'ready':return t('全文已就绪');
+  case 'challenge_paused':return t('知网验证挂起，请联系管理员');
+  case 'unsupported_drm':return t('文件受 DRM 保护，无法转换');
+  case 'unavailable':return t('全文暂不可获取');
+  case 'failed':return t('全文获取失败');
+  case 'not_configured':return t('全文按需获取尚未配置');
+  default:return '';
+ }
+}
+
+function acquisitionFailure(error:unknown):Acquisition{
+ if(error instanceof ApiError && typeof error.value.state==='string')return error.value as Acquisition;
+ return {state:'unavailable',retry_after:5,next_action:'wait'};
+}
+
 type DetailThesis=CnkiThesis&{
  title_en?:string|null;
  keywords?:string[];
@@ -35,6 +66,7 @@ type DetailThesis=CnkiThesis&{
  abstract_en?:string|null;
  filename?:string|null;
  metadata_source?:string;
+ acquisition?:Acquisition;
  resources?:{resources?:{pdf?:{state:string};document?:{state:string}}};
 };
 
@@ -202,6 +234,13 @@ function CnkiDetail(){
  const paperId=location.pathname.match(/^\/cnki\/papers\/(\d+)$/)?.[1];
  useFavoriteStates(paperId?[{source:'cnki',paperId}]:[],!!useAccount().user);
  const [paper,setPaper]=useState<DetailThesis|null>(null);
+ const base='/api/cnki/papers/'+paperId;
+ const pdfReady=paper?.resources?.resources?.pdf?.state==='ready';
+ const [acquisition,setAcquisition]=useState<Acquisition|null>(null);
+ const [submitting,setSubmitting]=useState(false);
+ const [hash,setHash]=useState(()=>location.hash);
+ const pdfPage=/^#pdf-reader&page=([1-9][0-9]*)$/.exec(hash)?.[1];
+
  const [referenceJump,setReferenceJump]=useState<ReferenceJump|null>(null);
  const handleReferenceJump=useCallback((order:number,source:HTMLElement)=>setReferenceJump(previous=>({order,source,token:(previous?.token||0)+1})),[]);
  const [citationOpen,setCitationOpen]=useState(false);
@@ -219,18 +258,89 @@ function CnkiDetail(){
  useEffect(()=>{
   let active=true;
   setError('');
-  void api('/api/cnki/papers/'+paperId)
-   .then(v=>{if(active)setPaper(v.paper);})
+  setPaper(null);setAcquisition(null);
+  void api(base)
+   .then(v=>{if(active){setPaper(v.paper);setAcquisition(v.paper.resources?.resources?.pdf?.state==='ready'?null:v.paper.acquisition||null);}})
    .catch(e=>{if(active)setError((e as Error).message);});
   return()=>{active=false;};
- },[paperId]);
+ },[base]);
+ useEffect(()=>{
+  const updateHash=()=>setHash(location.hash);
+  window.addEventListener('hashchange',updateHash);
+  return()=>window.removeEventListener('hashchange',updateHash);
+ },[]);
+
+ const acquisitionState=acquisition?.state||'not_fetched';
+ const requestId=acquisition?.request_id;
+ const polling=activeAcquisition.has(acquisitionState)||acquisition?.monitor===true;
+ const delay=Math.max(2,Math.min(10,acquisition?.retry_after_seconds||acquisition?.retry_after||5))*1000;
+
+ useEffect(()=>{
+  if(pdfReady||!paperId||(!polling&&acquisitionState!=='ready'))return;
+  const controller=new AbortController();
+  let timer:number|undefined,inFlight=false;
+  function schedule(wait:number){
+   if(!document.hidden&&!controller.signal.aborted&&!inFlight)timer=window.setTimeout(()=>void poll(),wait);
+  }
+  async function poll(){
+   if(document.hidden||controller.signal.aborted||inFlight)return;
+   inFlight=true;
+   try{
+    if(acquisitionState==='ready'){
+     const value=await api(base,'GET',undefined,controller.signal);
+     if(!controller.signal.aborted)setPaper(value.paper);
+    }else{
+     const url=requestId?'/api/cnki/requests/'+encodeURIComponent(requestId):base+'/resources';
+     const value=await api(url,'GET',undefined,controller.signal);
+     if(!controller.signal.aborted){
+      const result:Acquisition=requestId?value:value.acquisition;
+      if(result.state==='unavailable'&&result.next_action==='wait'){
+       setAcquisition({...result,request_id:requestId,monitor:true});
+      }else{
+       setAcquisition(result);
+      }
+     }
+    }
+   }catch(error){
+    if(!controller.signal.aborted&&acquisitionState!=='ready'){
+     const failure=acquisitionFailure(error);
+     setAcquisition({...failure,request_id:requestId,monitor:failure.next_action==='wait'});
+    }
+   }finally{
+    inFlight=false;
+    if(acquisitionState==='ready')schedule(delay);
+   }
+  }
+  function onVisibility(){
+   window.clearTimeout(timer);
+   schedule(delay);
+  }
+  document.addEventListener('visibilitychange',onVisibility);
+  schedule(acquisitionState==='ready'?0:delay);
+  return()=>{
+   controller.abort();
+   window.clearTimeout(timer);
+   document.removeEventListener('visibilitychange',onVisibility);
+  };
+ },[base,paperId,pdfReady,polling,acquisitionState,requestId,delay,acquisition]);
+
+ async function ensureFulltext(){
+  if(submitting||polling)return;
+  setSubmitting(true);
+  try{
+   setAcquisition(await api(base+'/resources/ensure','POST',{retry:acquisitionState==='failed'}));
+  }catch(error){
+   setAcquisition(acquisitionFailure(error));
+  }finally{
+   setSubmitting(false);
+  }
+ }
 
  const citationFetcher=useCallback(async(path:string)=>{
   if(!paper||path!=='/api/papers/'+paper.paper_id)throw Error('invalid_cnki_paper_request');
   return {paper:{number:String(paper.paper_id),record:cnkiCitationRecord(paper)}};
  },[paper]);
 
- const base='/api/cnki/papers/'+paperId;
  const informationId='cnki-information-'+paperId;
  const externalHref=safeCnkiHref(paper?.cnki_url);
  const advisors=(paper?.advisors||[]).filter(Boolean);
@@ -263,9 +373,20 @@ function CnkiDetail(){
     <div className="detail-record-toolbar"><div className="detail-record-actions">
      <button type="button" className="detail-citation-trigger" aria-label={t('获取引用格式：')+paper.title} onClick={()=>setCitationOpen(true)}><Icon name="quote"/>{t('引用')}</button>
      <FavoriteButton target={{source:'cnki',paperId:String(paper.paper_id)}} title={paper.title} detail/>
-     {paper.resources?.resources?.pdf?.state==='ready'&&<PaperPdfLink href={base+'/pdf/reader'}/>}
+     {pdfReady?<PaperPdfLink href={base+'/pdf/reader'}/>:<button type="button" className="primary"
+      aria-disabled={submitting||polling||['ready','unsupported_drm'].includes(acquisitionState)}
+      onClick={()=>{if(!['ready','unsupported_drm'].includes(acquisitionState))void ensureFulltext();}}>
+      <Icon name="file"/>{acquisitionState==='failed'?t('重试获取全文'):t('获取全文 (PDF / CAJ)')}</button>}
      {externalHref&&<PaperSourceLink href={externalHref} label={t('知网原文页')}/>}
     </div></div>
+    <div className="cnki-acquisition-status" role="status" aria-live="polite">
+     {pdfReady?(acquisitionState==='ready'?t('全文已就绪'):''):acquisitionLabel(acquisitionState)}
+     {!pdfReady&&acquisitionState==='queued'&&acquisition?.queue_position
+      ?' · '+t('排队位置 {position}',{position:acquisition.queue_position}):null}
+    </div>
+    {pdfReady&&pdfPage&&<p className="cnki-pdf-jump" id="pdf-reader">
+     <a href={base+'/files/pdf#page='+pdfPage} target="_blank" rel="noopener noreferrer">{t('打开 PDF 第 {page} 页',{page:pdfPage})}</a>
+    </p>}
    </header>
    <div className="detail-grid">
     <section className="detail-main" aria-label={t('论文内容')}>
@@ -288,7 +409,7 @@ function CnkiDetail(){
       </div>
      </section>}
      {documentReady&&<CnkiReader key={base} base={base} paperId={String(paper.paper_id)} onReady={scrollToReader} onReference={handleReferenceJump}/>}
-     <PaperReferences number={String(paper.paper_id)} fetcher={api} basePath={base+'/references'} jump={referenceJump}/>
+     <PaperReferences key={base+':'+pdfReady} number={String(paper.paper_id)} fetcher={api} basePath={base+'/references'} jump={referenceJump}/>
      <CitedByPanel key={base} base={base}/>
     </section>
     <aside className={'publication-sidebar'+(!layout.infoOpen?' is-collapsed':'')}>

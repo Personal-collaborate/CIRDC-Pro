@@ -400,6 +400,18 @@ confirmed institutional non-entitlement are normal terminal outcomes. Use
 wait_seconds=0 for submission bursts. Stable client_id and channel provide fair
 scheduling between API callers and browser users.
 
-## CNKI optional read-only catalog
+## CNKI catalog and on-demand full text
 
-For thesis search, metadata, advisor lineage, cross-library references and pinned cached reading, see [CNKI access](cnki.md). CNKI never submits acquisition work. Omit unified `sources` to include configured catalogs, or explicitly select `cnki`.
+For thesis search, metadata, advisor lineage, references and version-pinned reading, see
+[CNKI access](cnki.md). Omit unified `sources` to include configured catalogs, or
+explicitly select `cnki`.
+
+If `sources.cnki.ensure` is true, `ensure_cnki_resources` / `cnki-ensure`
+sends POST `/api/agent/v1/cnki/papers/{paper_id}/ensure` with optional
+`{"retry": false}` for a selected requested thesis. A cached PDF returns 200,
+and active work returns 202 with a request receipt. Poll `get_cnki_request` /
+`cnki-status` (GET `/api/agent/v1/cnki/requests/{request_id}`) using the returned
+`retry_after`. After `ready`, refresh `/api/cnki/papers/{paper_id}/resources`.
+When available, `/api/cnki/papers/{paper_id}/content` returns version-pinned
+`cnki_pdf_text` pages without HTML preparation. Follow `next_cursor` with the
+same version and format.

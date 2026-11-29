@@ -942,6 +942,7 @@ def _reference_item(item):
 
 
 def routes(catalog=None, *, resource_provider=None):
+    from .cnki_acquisition import acquisition_status
     from .cnki_resources import ResourceError, resource_routes
     profile = os.environ.get("CIRDC_CNKI_READER_CONFIG")
     if catalog is None and not profile:
@@ -979,7 +980,8 @@ def routes(catalog=None, *, resource_provider=None):
                 paper = await run_in_threadpool(catalog.paper, paper_id=paper_id)
                 if not paper:
                     raise CatalogNotFound("not_found")
-                value = {"paper": paper}
+                acquisition = await run_in_threadpool(acquisition_status, catalog.config, paper_id, paper["resources"])
+                value = {"paper": {**paper, "acquisition": acquisition}}
             else:
                 options = {key: params[key] for key in ("field", "sort", "view", "k", "terms", "degree", "institution", "major",
                                                         "clc", "year_from", "year_to", "totals", "advisor", "has_fulltext",

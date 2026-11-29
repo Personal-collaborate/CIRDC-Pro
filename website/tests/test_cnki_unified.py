@@ -109,7 +109,7 @@ def test_cnki_account_favorites_and_current_app_routes(website, cnki_catalog, mo
     assert [row['paper_id'] for row in matches.json()['items']] == ['1']
     assert client.get('/cnki/papers/1').status_code == 200
     assert '<meta name="cirdc-cnki" content="enabled">' in client.get('/').text
-    assert client.get('/api/agent/v1/capabilities').json()['sources']['cnki']['read_only']
+    assert client.get('/api/agent/v1/capabilities').json()['sources']['cnki']['ensure'] is True
     found = client.get('/api/agent/v1/search?sources=cnki').json()
     assert found['items'][0]['detail_url'].startswith('/api/cnki/papers/')
     removed = client.post('/api/me/favorites/remove', json={'ids': [identity]}, headers=headers)
@@ -145,6 +145,8 @@ def test_cnki_mcp_tools_are_optional_readonly_and_call_real_routes(cnki_catalog,
     expected = {'search_cnki', 'resolve_cnki', 'get_cnki_paper', 'get_cnki_advisors', 'get_cnki_references', 'get_cnki_resources', 'read_cnki_content'}
     assert expected <= tools.keys()
     assert all(tools[name].annotations.readOnlyHint for name in expected)
+    assert tools['ensure_cnki_resources'].annotations.readOnlyHint is False
+    assert tools['get_cnki_request'].annotations.readOnlyHint is True
     from cirdc.web.cnki import routes
     bridge.app = Starlette(routes=routes(cnki_catalog))
     ctx = SimpleNamespace(request_context=SimpleNamespace(request=SimpleNamespace(base_url='http://localhost/', client=('127.0.0.1', 0), headers={})))

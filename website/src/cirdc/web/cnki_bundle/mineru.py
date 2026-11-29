@@ -110,7 +110,7 @@ def fetch_output(pdf_path, destination, config, *, session=None, clock=time.mono
                 raise MinerUError("mineru_file_failed")
             if state == "completed" and "result_url" in file:
                 version = file.get("parse", {}).get("parser_version", "")
-                if not version.startswith("4.1."):
+                if not version.startswith(("4.1.", "4.2.")):
                     raise MinerUError("mineru_version_mismatch")
                 destination.mkdir(parents=True, exist_ok=True)
                 archive = destination / "result.zip"
