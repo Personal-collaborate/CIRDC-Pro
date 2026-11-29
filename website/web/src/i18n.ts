@@ -1039,3 +1039,16 @@ Object.assign(messages,{"{code} 全部分类": "All {code} categories", "如 ees
 Object.assign(messages,{"最新投稿":"Newest submissions","首次投稿日期（UTC+8）":"First submitted (UTC+8)","日期未提供":"Date not provided"});
 Object.assign(messages,{"更多设置":"More settings","检索选项":"Search options","仅原写法":"Exact spelling only"});
 Object.assign(messages,{"检索来源":"Search sources","至少保留一个来源":"Keep at least one source","IEEE 筛选":"IEEE filters","arXiv 筛选":"arXiv filters","刊会与类型":"Venues and types","分类代码":"Category codes","时间从新到旧":"Newest first","输入作者姓名":"Enter an author name","搜索标题、作者、摘要，或输入编号 / DOI / arXiv 编号":"Search titles, authors and abstracts, or enter a number, DOI or arXiv ID","IEEE 与 arXiv 论文检索":"IEEE and arXiv paper search","IEEE 论文":"IEEE papers","arXiv 论文":"arXiv papers","{source} 暂时无法检索，当前结果不含该来源。":"{source} is temporarily unavailable; these results do not include it.","重试":"Retry","当前字段仅匹配 {source} 论文":"This field matches {source} papers only","arXiv 检索暂未启用":"arXiv search is not enabled","试试其他搜索词，或放宽筛选条件。":"Try other search terms or relax the filters."});
+Object.assign(messages,{
+ "正在检查 PDF…":"Checking PDF…",
+ "重新检查 PDF":"Retry PDF check",
+ "正在确认状态…":"Checking status…",
+ "正在检查 PDF 可用性…":"Checking PDF availability…",
+ "PDF 状态检查失败，可重试检查":"PDF status check failed; retry available",
+ "当前暂无本地 PDF，可点击获取":"No local PDF yet; available to fetch",
+ "已提交 PDF 获取请求":"PDF retrieval request submitted",
+ "正在等待 PDF 任务更新":"Waiting for PDF task update",
+ "PDF 获取未完成，可点击重试":"PDF retrieval incomplete; retry available",
+ "已确认当前无可获取的 PDF":"Confirmed no PDF is available",
+ "PDF 已就绪，可点击阅读":"PDF ready to read"
+});

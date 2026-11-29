@@ -2,7 +2,7 @@ import type {AuthorReference} from './authorLinks';
 import type {ResourceCoverage} from './resourceCoverage';
 
 export type User={username:string;role:string;must_change:boolean;csrf:string};
-export type ReadingResource={reader_href?:string;media_type?:string;kind?:string;id:string;href:string;label:string;label_i18n?:Record<string,string>;note?:string;note_i18n?:Record<string,string>;size_bytes?:number};
+export type ReadingResource={reader_href?:string;media_type?:string;kind?:string;state?:string;readable?:boolean;id:string;href:string;label:string;label_i18n?:Record<string,string>;note?:string;note_i18n?:Record<string,string>;size_bytes?:number};
 export type Highlighted={text:string;highlights:[number,number][]};
 export type MatchReason={field:string;terms:{query:string;matched:string[];alias:boolean}[]};
 export type Passage={ordinal:number;kind:string;section:string;section_id:string|null;version:string;fingerprint:string;match:string;excerpt:Highlighted};

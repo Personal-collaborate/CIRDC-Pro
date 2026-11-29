@@ -8,6 +8,7 @@ import {time} from './format';
 import Icon from './Icon';
 import {PdfAcquisition} from './PdfAcquisition';
 import {PaperPdfLink as CachedPdfLink,PaperSourceLink} from './PaperResourceLinks';
+import {isPdfResource,readingHref,resourceHref,resolveCachedPdfHref,resolvePdfAcquisitionHref} from './pdfStatus';
 import MetadataMaintenance from './MetadataMaintenance';
 import ReaderLayoutControls,{useReaderLayout} from './ReaderLayoutControls';
 import ScientificTitle from './ScientificTitle';
@@ -26,16 +27,15 @@ const CitationDialog=React.lazy(()=>import('./CitationDialog'));
 const DocumentReader=React.lazy(()=>import('./DocumentReader').then(module=>({default:module.DocumentReader})));
 
 function text(value:unknown){return typeof value==='string'?value.replace(/<[^>]*>/g,''):'';}
-function resourceHref(value:unknown){return typeof value==='string'&&value.startsWith('/api/resources/')?value:undefined;}
-export function readingHref(item:ReadingResource){return resourceHref(item.reader_href)||resourceHref(item.href);}
-function isPdfResource(item:ReadingResource){return item.media_type?.split(';')[0].trim().toLowerCase()==='application/pdf';}
+export {readingHref};
 function PaperPdfLink({items,notice,noticeLocales,auto=false}:{items?:ReadingResource[];notice?:string;noticeLocales?:Record<string,string>;auto?:boolean}){
  const noticeId=React.useId();
- const pdf=(items||[]).find(item=>item.kind!=='document'&&resourceHref(item.href)&&isPdfResource(item));
+ const cachedHref=resolveCachedPdfHref(items);
+ if(cachedHref)return <CachedPdfLink href={cachedHref}/>;
+ const acquisitionHref=resolvePdfAcquisitionHref(items);
+ if(acquisitionHref)return <PdfAcquisition key={acquisitionHref} href={acquisitionHref} api={api} auto={auto}/>;
  const missingText=localizedText(noticeLocales,notice||t('暂无已关联 PDF'));
- const acquisition=(items||[]).find(item=>item.kind==='pdf-acquisition'&&item.href?.startsWith('/api/content/'));
- if(acquisition)return <PdfAcquisition key={acquisition.href} href={acquisition.href} api={api} auto={auto}/>;
- return pdf?<CachedPdfLink href={readingHref(pdf)}/>:<span className="pdf-unavailable"><button type="button" className="detail-pdf-trigger reading-pdf-unavailable" disabled aria-describedby={noticeId} title={missingText}><Icon name="file"/>{t('阅读 PDF')}</button><span id={noticeId} className="pdf-unavailable-reason">{missingText}</span></span>;
+ return <span className="pdf-unavailable"><button type="button" className="detail-pdf-trigger reading-pdf-unavailable" disabled aria-describedby={noticeId} title={missingText}><Icon name="file"/>{t('阅读 PDF')}</button><span id={noticeId} className="pdf-unavailable-reason">{missingText}</span></span>;
 }
 type Locate={q:string;terms:string;passage:number;version:string|null};
 type Hits={state:string;items:Passage[];total:number;match:string;alternatives:string[][]};

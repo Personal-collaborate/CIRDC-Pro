@@ -18,6 +18,7 @@ const shapes={
  appearance:<><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17a8.5 8.5 0 0 0 0-17Z" className="icon-fill"/></>,
  info:<><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5M12 7.8v.2"/></>,
  download:<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>,
+ refresh:<><path d="M20 11a8 8 0 0 0-14.6-4.5M4 4v4.5h4.5"/><path d="M4 13a8 8 0 0 0 14.6 4.5M20 20v-4.5h-4.5"/></>,
  copy:<><rect x="8.5" y="8.5" width="11.5" height="11.5" rx="2"/><path d="M15.5 8.5V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7.5a2 2 0 0 0 2 2h2.5"/></>,
  lock:<><rect x="5" y="11" width="14" height="9.5" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></>,
  terminal:<><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="m7.5 9.5 3 2.5-3 2.5M13 15h3.5"/></>,
