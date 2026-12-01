@@ -23,6 +23,16 @@ new password must be changed at the next login. Initial accounts come from priva
 Account initialization is independent of operating-system authentication. Passwords, session tokens, and database credentials must not enter
 source control or logs.
 
+Reader sign-in and self-registration issue a persistent HttpOnly, SameSite=Strict
+cookie and a matching 30-day session in the account database. Opening the site
+checks the session and renews both expirations at most once per day. Existing
+unexpired reader sessions receive the same renewal; expired sessions require
+sign-in. Browser and service restarts preserve valid sessions. Logout revokes the
+current session; password changes, resets and account disabling revoke all of
+that account's sessions. Administrator sessions expire after one hour without
+renewal. Cookies belong to the browser profile and host used to sign in, so
+different hostnames or IP addresses require separate sign-ins.
+
 For a versioned deployment, run `sh tools/web deploy <release-id>`
 from the unified repository root (or `bash tools/deploy_web.sh <release-id>`
 from this website directory). Set `CIRDC_WEB_ROOT` explicitly to the existing deployment;
@@ -61,6 +71,9 @@ render placeholders privately and retain the installed environment during releas
 
 The FTS5 index uses SQLite's Unicode tokenizer and searches title, ordered author
 names, classified keywords, and abstract text. BM25 weights are 8/3/5/1.
+For multi-word relevance searches, a small set of candidates found through
+mandatory terms can be checked with the full query and the same tokenizer.
+If this proves a single match, the reader returns it with a neutral score.
 Searches match all entered words; raw FTS expressions are not accepted. Quoted text is
 an exact phrase. Recognized technical terms form one group of equivalent spellings
 (for example SAR ADC / successive-approximation ADC, ΔΣ / ΣΔ / delta-sigma / DSM ADC,

@@ -17,6 +17,11 @@ from .venues import parse_venue_any, add_filter as add_venue_filter
 from .query import article_number, describe, fts_expression, normalize_doi, parse
 
 
+FTS_COLUMNS = 'title,authors,keywords,abstract'
+FTS_TOKENIZER = "tokenize='unicode61 remove_diacritics 2'"
+FTS_CANDIDATE_LIMIT = 32
+
+
 def now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -32,7 +37,7 @@ def initialize(db):
         save_meta(db, phase='upgrading')
         db.commit()
         print(json.dumps({'phase': 'upgrading', 'new_indexes': len(required - existing)}), flush=True)
-    db.executescript('''
+    db.executescript(f'''
     CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS venue_members(
       kind TEXT NOT NULL,series TEXT NOT NULL,member TEXT NOT NULL,PRIMARY KEY(kind,series,member));
@@ -57,8 +62,8 @@ def initialize(db):
       venue,year DESC,order_number DESC,number DESC,kind,abstract_state,keywords_state);
     CREATE INDEX IF NOT EXISTS docs_facets_by_id ON docs(
       id,kind,venue,year,abstract_state,keywords_state,order_number,number);
-    CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(title,authors,keywords,abstract,
-      content='docs',content_rowid='id',tokenize='unicode61 remove_diacritics 2');
+    CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5({FTS_COLUMNS},
+      content='docs',content_rowid='id',{FTS_TOKENIZER});
     CREATE TRIGGER IF NOT EXISTS docs_ai AFTER INSERT ON docs BEGIN
       INSERT INTO search(rowid,title,authors,keywords,abstract)
       VALUES(new.id,new.title,new.authors,new.keywords,new.abstract); END;
@@ -335,6 +340,33 @@ def interpret(params, field):
     return {'terms': terms, 'groups': groups}
 
 
+def small_match_set(db, groups, field, filters, filter_args, expression):
+    """Check the original FTS expression on a small, exhaustive candidate set."""
+    words = sorted((g for g in groups if g['kind'] == 'word'), key=lambda g: len(g['text']), reverse=True)
+    if len(words) < 3:
+        return None
+    candidates = db.execute(
+        'SELECT rowid FROM search WHERE search MATCH ? LIMIT ?',
+        (fts_expression(words[:3], field), FTS_CANDIDATE_LIMIT + 1),
+    ).fetchall()
+    if not candidates:
+        return []
+    if len(candidates) > FTS_CANDIDATE_LIMIT:
+        return None
+
+    # Each selected word is mandatory in the original expression. Retokenize only
+    # these candidates with the same columns and tokenizer to check all remaining
+    # words, phrases and aliases without walking their corpus-wide posting lists.
+    db.execute(f'CREATE VIRTUAL TABLE temp.candidate_search USING fts5({FTS_COLUMNS},{FTS_TOKENIZER})')
+    placeholders = ','.join('?' for _ in candidates)
+    where = ' AND '.join([f'd.id IN ({placeholders})', *filters])
+    db.execute(f'INSERT INTO candidate_search(rowid,{FTS_COLUMNS}) '
+               f'SELECT d.id,{FTS_COLUMNS} FROM docs d WHERE {where}',
+               (*[row[0] for row in candidates], *filter_args))
+    return [row[0] for row in db.execute('SELECT rowid FROM candidate_search WHERE candidate_search MATCH ?',
+                                          (expression,))]
+
+
 def _search_uncached(params):
     totals = params.get('totals', 'include')
     if totals not in ('include', 'defer', 'only'):
@@ -402,18 +434,38 @@ def _search_uncached(params):
         outer_sort = 'h.score,h.id' if ranked else 'd.year DESC,d.order_number DESC,d.number DESC'
         # Rank only identifiers first; fetching abstracts for every candidate makes common
         # searches proportional to the full text payload instead of the selected page.
-        sql = ('WITH hits AS (SELECT ' + row_id + ' AS id,' + score + ' AS score FROM ' + source
-               + (' WHERE ' + ' AND '.join(clauses) if clauses else '') + ' ORDER BY ' + sort + ' LIMIT ?) '
-               'SELECT d.number,d.doi,d.title,d.authors,d.publication,d.year,d.kind,d.venue,'
-               'd.abstract_state,d.keywords_state,d.updated,d.order_number,substr(d.abstract,1,400) AS snippet,'
-               'h.score AS rank,h.id AS index_id FROM hits h CROSS JOIN docs d ON d.id=h.id ORDER BY ' + outer_sort)
+        where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
+        hits = ('SELECT ' + row_id + ' AS id,' + score + ' AS score FROM ' + source
+                + where + ' ORDER BY ' + sort + ' LIMIT ?')
+        page_args = (*args, size + 1)
         started = time.monotonic()
         db.set_progress_handler(lambda: int(time.monotonic() - started > 4), 10000)
         count_source = 'search' if use_fts and not filtered else source
         count_sql = ('SELECT COUNT(*) FROM ' + count_source
                      + (' WHERE ' + ' AND '.join(count_clauses) if count_clauses else ''))
-        total = None if totals == 'defer' else 0 if impossible else db.execute(count_sql, count_args).fetchone()[0]
-        rows = [] if impossible or totals == 'only' else [dict(r) for r in db.execute(sql, (*args, size + 1))]
+        small_matches = None
+        if ranked and not impossible and not params.get('cursor'):
+            small_matches = small_match_set(db, understood['groups'], None if field == 'all' else field,
+                                            extra, extra_args, count_args[0])
+        total = None
+        if totals != 'defer':
+            if impossible:
+                total = 0
+            elif small_matches is not None:
+                total = len(small_matches)
+            else:
+                total = db.execute(count_sql, count_args).fetchone()[0]
+        rows = []
+        if not impossible and total != 0 and small_matches != [] and totals != 'only':
+            if small_matches is not None and len(small_matches) == 1:
+                # A single match needs no corpus-wide BM25 score for ordering.
+                hits = 'SELECT ? AS id,0.0 AS score'
+                page_args = (small_matches[0],)
+            sql = ('WITH hits AS (' + hits + ') '
+                   'SELECT d.number,d.doi,d.title,d.authors,d.publication,d.year,d.kind,d.venue,'
+                   'd.abstract_state,d.keywords_state,d.updated,d.order_number,substr(d.abstract,1,400) AS snippet,'
+                   'h.score AS rank,h.id AS index_id FROM hits h CROSS JOIN docs d ON d.id=h.id ORDER BY ' + outer_sort)
+            rows = [dict(r) for r in db.execute(sql, page_args)]
         cursor = None
         if len(rows) > size:
             rows = rows[:size]

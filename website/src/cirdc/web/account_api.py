@@ -4,6 +4,7 @@ import secrets
 
 from starlette.concurrency import run_in_threadpool
 from starlette.routing import Route
+from .auth import session_lifetime
 
 
 def registration_open(interface, public_reader, value=None):
@@ -19,7 +20,7 @@ def registration_open(interface, public_reader, value=None):
 def auth_routes(accounts, interface, public_reader, registration, response, body):
     cookie = 'cirdc_' + interface
     pre_cookie = 'cirdc_pre_' + interface
-    lifetime = 3600 if interface == 'admin' else 28800
+    lifetime = session_lifetime(interface)
 
     def client(request):
         return request.client.host if request.client else ''
@@ -29,7 +30,11 @@ def auth_routes(accounts, interface, public_reader, registration, response, body
         value = {'user': user, 'interface': interface, 'registration': registration,
                  'authentication_required': not public_reader, 'access_mode': 'public' if public_reader else 'required'}
         if user:
-            return response({**value, 'csrf': user['csrf']})
+            result = response({**value, 'csrf': user['csrf']})
+            token = request.cookies.get(cookie, '')
+            if await run_in_threadpool(accounts.renew, token, interface):
+                result.set_cookie(cookie, token, httponly=True, samesite='strict', max_age=lifetime)
+            return result
         # Anonymous public visitors get no cookie unless they open the sign-in or registration form.
         if public_reader and request.query_params.get('prepare') != '1':
             return response({**value, 'csrf': ''})

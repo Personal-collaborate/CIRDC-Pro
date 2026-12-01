@@ -1,7 +1,9 @@
 from contextlib import closing
+import sqlite3
 
 import pytest
 
+from cirdc.web import index
 from cirdc.web.index import initialize, put_rows, save_meta, search
 from cirdc.web.query import article_number, normalize_doi, parse, tokens
 from cirdc.web.ranking import top
@@ -99,6 +101,51 @@ def test_doi_forms_find_the_exact_record(quality_index):
         result = search({'q': value})
         assert numbers(result) == ['101'] and result['query']['doi'] == '10.1109/jssc.2020.3000001'
     assert numbers(top({'q': 'doi:10.1109/JSSC.2020.3000001'})) == ['101']
+
+
+def test_one_ieee_match_skips_bm25_in_all_totals_modes(quality_index, monkeypatch):
+    title = 'Time-domain segmentation based massively parallel simulation for ADCs'
+    with closing(connect('search.sqlite')) as db:
+        put_rows(db, [
+            {'number': number, 'data': {'articleTitle': candidate, 'publicationYear': '2013'},
+             'abstract_state': 'pending', 'keywords_state': 'pending'}
+            for number, candidate in [('6560732', title), ('201', 'Massively parallel segmentation and simulation')]
+        ])
+        db.commit()
+
+    def without_rank(name):
+        db = connect(name)
+
+        def authorize(action, table, column, *_):
+            if action == sqlite3.SQLITE_READ and (table, column) == ('search', 'rank'):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        db.set_authorizer(authorize)
+        return db
+
+    monkeypatch.setattr(index, 'connect', without_rank)
+    for mode, total in [('defer', None), ('include', 1), ('only', 1)]:
+        result = search({'q': title, 'totals': mode, 'year_from': '2013'})
+        assert result['total'] == total and result['next_cursor'] is None
+        assert numbers(result) == ([] if mode == 'only' else ['6560732'])
+    assert numbers(search({'q': title, 'totals': 'defer', 'year_from': '2014'})) == []
+
+
+def test_small_match_probe_keeps_ranked_pages_and_cursors_compatible(quality_index, monkeypatch):
+    params = {'q': 'analog design CMOS', 'limit': '1'}
+    first = index._search_uncached(params)
+    cursor = first['next_cursor']
+    assert first['total'] > 1 and cursor
+    second = index._search_uncached({**params, 'cursor': cursor})
+    assert numbers(first) != numbers(second)
+
+    monkeypatch.setattr(index, 'FTS_CANDIDATE_LIMIT', 0)
+    without_probe = index._search_uncached(params)
+    assert without_probe['items'] == first['items']
+    assert without_probe['total'] == first['total']
+    assert without_probe['next_cursor'] == cursor
+    assert index._search_uncached({**params, 'cursor': cursor})['items'] == second['items']
 
 
 def test_top_k_ranks_names_and_whole_titles_first_with_reasons(quality_index):

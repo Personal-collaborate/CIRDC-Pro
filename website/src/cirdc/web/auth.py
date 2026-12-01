@@ -8,6 +8,15 @@ from argon2.exceptions import VerificationError, InvalidHashError
 from .settings import connect
 
 
+READER_SESSION_SECONDS = 30 * 86400
+ADMIN_SESSION_SECONDS = 3600
+SESSION_RENEW_INTERVAL = 86400
+
+
+def session_lifetime(interface):
+    return ADMIN_SESSION_SECONDS if interface == 'admin' else READER_SESSION_SECONDS
+
+
 class Accounts:
     def __init__(self):
         self.hasher = PasswordHasher()
@@ -127,7 +136,7 @@ class Accounts:
             db.execute('DELETE FROM attempts WHERE username=?', (username,))
             db.execute('INSERT INTO sessions VALUES(?,?,?,?,?)',
                        (hashlib.sha256(token.encode()).hexdigest(), username, interface, csrf,
-                        time.time() + (3600 if interface == 'admin' else 28800)))
+                        time.time() + session_lifetime(interface)))
             self.audit(username, 'login', interface, '', db)
         return token, {'username': username, 'role': user['role'], 'must_change': bool(user['must_change']), 'csrf': csrf}
 
@@ -148,6 +157,19 @@ class Accounts:
     def logout(self, token):
         with self.db() as db:
             db.execute('DELETE FROM sessions WHERE token_hash=?', (hashlib.sha256(token.encode()).hexdigest(),))
+
+    def renew(self, token, interface):
+        """Renew a returning reader at most daily, without reviving expired or revoked sessions."""
+        if not token or interface != 'reader':
+            return False
+        now = time.time()
+        with self.db() as db:
+            return bool(db.execute(
+                'UPDATE sessions SET expires=? WHERE token_hash=? AND interface=? '
+                'AND expires>? AND expires<=? '
+                'AND username IN (SELECT username FROM users WHERE active=1 AND must_change=0)',
+                (now + READER_SESSION_SECONDS, hashlib.sha256(token.encode()).hexdigest(), interface,
+                 now, now + READER_SESSION_SECONDS - SESSION_RENEW_INTERVAL)).rowcount)
 
     def change(self, username, current_password, new_password):
         if not isinstance(new_password, str) or len(new_password) < 8 or len(new_password) > 1024:
