@@ -2,6 +2,7 @@ import {useEffect,useId,useRef,useState} from 'react';
 import katex from 'katex';
 import 'katex/dist/katex.min.css';
 import './arxivReader.css';
+import './pdfParseControl.css';
 import {t,locale} from './i18n';
 import {restoreDocumentReferences} from './documentReferences';
 import {restoreDocumentHeadings} from './documentHeadings';
@@ -36,6 +37,9 @@ export function DocumentReader({resource,fetcher,onReady,paperNumber,onReference
  const focusCallback=useRef(onFocusResult);useEffect(()=>{focusCallback.current=onFocusResult;},[onFocusResult]);
  const [value,setValue]=useState<any>(),[body,setBody]=useState(''),[error,setError]=useState(''),[image,setImage]=useState<{src:string;alt:string}|null>(null);
  const [requestFailure,setRequestFailure]=useState<Feedback>();
+ const [pdfChoice,setPdfChoice]=useState<{href:string;version:string}>(),[pdfSubmitting,setPdfSubmitting]=useState(false),[pdfError,setPdfError]=useState('');
+ const pdfSubmission=useRef(false),loadedResource=useRef('');
+ const selectedPDF=pdfChoice?.href===resource?.href?pdfChoice?.version:undefined;
  const [retry,setRetry]=useState(0);const retryRequested=useRef(false);
  const element=useRef<HTMLDivElement>(null),tocElement=useRef<HTMLDetailsElement>(null);const current=useRef(0);
  const [activeSection,setActiveSection]=useState(''),[tocOpen,setTocOpen]=useState(()=>window.matchMedia(sidebarQuery).matches);
@@ -49,15 +53,17 @@ export function DocumentReader({resource,fetcher,onReady,paperNumber,onReference
  },[]);
  useEffect(()=>{
   if(!resource)return;let active=true;let fallbackChecked=false;let timer:ReturnType<typeof setTimeout>|undefined;let version='';const request=++current.current;
-  const flow=new ResourceFlow(localURL(resource.href),'content',fetcher);
-  setExpanded(true);setValue(undefined);if(!retryRequested.current)setBody('');setError('');setRequestFailure(undefined);setHeadingTitles({});
+  const href=localURL(resource.href);
+  const readerFetch:Fetcher=(path,method,data)=>fetcher(path===href&&(!method||method==='GET')&&selectedPDF?href+'?version='+encodeURIComponent(selectedPDF):path,method,data);
+  const flow=new ResourceFlow(href,'content',readerFetch);
+  setExpanded(true);if(loadedResource.current!==resource.href){loadedResource.current=resource.href;setValue(undefined);setBody('');setPdfError('');setPdfSubmitting(false);pdfSubmission.current=false;}setError('');setRequestFailure(undefined);setHeadingTitles({});
   function schedule(delay:number){if(active)timer=setTimeout(()=>void poll(),delay);}
   function failed(){if(!active)return;const failure=flow.failure||{next_action:terminal(flow.lastValue)?'stop':'wait',retry_after_seconds:5};setRequestFailure(failure);if(!terminal(failure)&&failure.next_action==='wait')schedule(queryDelay(failure));}
-  async function update(v:any){if(!active||request!==current.current||!v)return;setValue(v);setRequestFailure(flow.failure);
+  async function update(v:any){if(!active||request!==current.current||!v)return;setRequestFailure(flow.failure);
    if(v.document&&v.document.version!==version){const url=localURL(v.document.body_url);const r=await fetch(url,{credentials:'same-origin'});if(!r.ok)throw Error(t('正文暂不可读取'));const html=await r.text();if(!active||request!==current.current)return;version=v.document.version;setBody(html)}
-   setError('');
+   setValue(v);setPdfSubmitting(false);setError('');
    if(contentDocumentReady(v)&&version===v.document.version)readyCallback.current?.();
-   if(contentPending(v))schedule(queryDelay(v));
+   if(contentPending(v)||['queued','fetching','body_ready'].includes(v.pdf_reparse?.state))schedule(queryDelay(v));
   }
   async function poll(){try{let v=await flow.read();if(!active||request!==current.current)return;if(v?.state==='source_no_body'&&!fallbackChecked&&automatic&&shouldEnsureContent(v)){fallbackChecked=true;await flow.submit(false);v=await flow.read();}await update(v)}catch{failed();}}
   void(async()=>{try{
@@ -68,7 +74,19 @@ export function DocumentReader({resource,fetcher,onReady,paperNumber,onReference
    await update(v);
   }catch{failed();}})();
   return()=>{active=false;flow.closed=true;if(timer)clearTimeout(timer)};
- },[resource?.href,fetcher,retry,automatic]);
+ },[resource?.href,fetcher,retry,automatic,selectedPDF]);
+ const pdfVersions:Array<{version:string;tier:string}>=value?.pdf_versions||[];
+ const otherPDF=pdfVersions.find(v=>v.tier!==(value?.document?.tier||'standard'));
+ const pdfBusy=pdfSubmitting||['queued','fetching','body_ready'].includes(value?.pdf_reparse?.state);
+ async function changePDF(){
+  if(!resource||pdfSubmission.current)return;
+  if(otherPDF){setPdfError('');setImage(null);setPdfChoice({href:resource.href,version:otherPDF.version});return;}
+  if(pdfBusy)return;
+  const request=current.current;pdfSubmission.current=true;setPdfSubmitting(true);setPdfError('');
+  try{await fetcher(localURL(value.pdf_reparse.href),'POST',{version:value.document.version});if(request===current.current)setRetry(n=>n+1);}
+  catch{if(request===current.current){setPdfError('Advanced 引擎解析请求未完成，请重试。');setPdfSubmitting(false);}}
+  finally{if(request===current.current)pdfSubmission.current=false;}
+ }
  useEffect(()=>{
   if(!element.current||!body)return;
   setHeadingTitles(restoreDocumentHeadings(element.current));
@@ -78,7 +96,7 @@ export function DocumentReader({resource,fetcher,onReady,paperNumber,onReference
   for(const node of element.current.querySelectorAll<HTMLElement>('.doc-math')){
    let tex=node.dataset.copyTex??node.textContent??'';const display=node.dataset.copyDisplay==='block'||tex.startsWith('\\[');tex=tex.replace(/^\\[([]/,'').replace(/\\[)\]]$/,'');
    node.dataset.copyTex=tex;node.dataset.copyDisplay=display?'block':'inline';
-   try{katex.render(documentMathForDisplay(tex),node,{displayMode:display,throwOnError:false,trust:false,strict:'ignore',output:'htmlAndMathml',maxExpand:1000})}catch{node.textContent=tex}
+   try{katex.render(documentMathForDisplay(tex,display),node,{displayMode:display,throwOnError:false,trust:false,strict:'ignore',output:'htmlAndMathml',maxExpand:1000})}catch{node.textContent=tex}
   }
  },[body,value?.document?.source,paperNumber,arxiv]);
  useEffect(()=>{
@@ -183,6 +201,12 @@ export function DocumentReader({resource,fetcher,onReady,paperNumber,onReference
   <div className="section-heading references-heading"><h2><button type="button" className="reference-toggle" aria-label={expanded?t('收起正文'):t('展开正文')} aria-controls={contentId} aria-expanded={expanded} onClick={()=>{setImage(null);setExpanded(value=>!value);}}>{t('文章正文')}</button></h2>{expanded&&<span className={'badge '+(value?.state||'queued')}>{t(contentLabel(value))}</span>}</div>
   <div id={contentId} hidden={!expanded}>
   <p className="muted document-progress" role="status">{value?.document?<>{t(sourceLabels[value.document.source]||'来源：官网正文')}{' · '}{t('图片资源：')}{value.document.assets_ready} / {value.document.assets_total}{t(' · 获取时间：')}{value.document.fetched_at?new Date(value.document.fetched_at).toLocaleString(locale()):'—'}</>:t(value?.next_action?'':contentReason(value))}</p>
+  {value?.document?.source==='pdf_parse'&&value?.pdf_reparse&&<div className="pdf-parse-control">
+   <button type="button" disabled={pdfBusy&&!otherPDF} aria-describedby={contentId+'-engine-help'} onClick={()=>void changePDF()}>{t(otherPDF?(otherPDF.tier==='advanced'?'切换到 Advanced 引擎解析版本':'切换到 Standard 引擎解析版本'):pdfBusy?'Advanced 引擎解析中…':value.pdf_reparse.state==='failed'?'重试 Advanced 引擎解析':'用 Advanced 引擎重新解析')}</button>
+   <div className="pdf-engine-details"><span className="muted" role="status">{t('当前引擎：')}{t(value.document.tier==='advanced'?'Advanced 引擎':'Standard 引擎')}{value.pdf_reparse.state==='failed'&&!otherPDF?' · '+t('Advanced 引擎解析失败，原版本仍可阅读。'):''}</span>
+   <small id={contentId+'-engine-help'} className="muted">{t('默认使用 Standard 引擎即可，仅在图表复杂或转换问题较多时尝试 Advanced 引擎。')}</small></div>
+   {pdfError&&<span className="error" role="alert">{t(pdfError)}</span>}
+  </div>}
   {value?.state==='partial'&&<p className="hint">{t('部分图片暂未加载。')}</p>}
   <ResourceFeedback value={value} request={requestFailure}/>
   {error&&<p className="error" role="alert">{t(error)}</p>}

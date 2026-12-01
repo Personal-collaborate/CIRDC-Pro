@@ -33,18 +33,28 @@ function Preview({result,format,onFormat,onClose,manual}:{result:CopyResult;form
 export default function SelectionCopyToolbar({snapshot,onDismiss}:{snapshot:CopySnapshot;onDismiss:()=>void}){
  useLanguage();const toolbar=useRef<HTMLDivElement>(null),[position,setPosition]=useState<{left:number;top:number}|null>(null),[notice,setNotice]=useState(''),[result,setResult]=useState<CopyResult|null>(null),[preview,setPreview]=useState(false),[manual,setManual]=useState(false),[format,setFormat]=useState<CopyFormat>('markdown');
  const activeToken=useRef(snapshot.token),mounted=useRef(true);activeToken.current=snapshot.token;
+ const anchor=useRef<{token:number;left:number;top:number;width:number;height:number}|null>(null);
  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
  useEffect(()=>{setResult(null);setNotice('');},[snapshot.token]);
  useLayoutEffect(()=>{
   let frame=0;
-  function update(){
+  function update(reposition=false){
    frame=0;if(!snapshot.range.startContainer.isConnected||!snapshot.range.endContainer.isConnected){onDismiss();return;}
    const box=toolbar.current;if(!box)return;const rects=Array.from(snapshot.range.getClientRects()),rect=rects.find(r=>r.bottom>0&&r.top<innerHeight)||snapshot.range.getBoundingClientRect();
    if(!rect.width&&!rect.height){if(!preview)onDismiss();return;}
-   const width=box.offsetWidth,height=box.offsetHeight,mobile=window.matchMedia('(max-width:760px)').matches;
-   setPosition({left:mobile?Math.max(12,(innerWidth-width)/2):Math.max(12,Math.min(rect.left+(rect.width-width)/2,innerWidth-width-12)),top:mobile?Math.max(12,(window.visualViewport?.height||innerHeight)-height-16):Math.max(12,Math.min(rect.top>height+16?rect.top-height-8:rect.bottom+8,innerHeight-height-12))});
+   const saved=anchor.current?.token===snapshot.token?anchor.current:null;
+   if(!saved)box.style.maxWidth='';
+   const width=Math.min(saved?.width??box.offsetWidth,innerWidth-24),height=saved?.height??box.offsetHeight,mobile=window.matchMedia('(max-width:760px)').matches;
+   const viewHeight=mobile?(window.visualViewport?.height||innerHeight):innerHeight;
+   // Content changes grow from the original left edge; only viewport/scroll changes reanchor.
+   const left=saved&&!reposition?saved.left:mobile?Math.max(12,(innerWidth-width)/2):Math.max(12,Math.min(rect.left+(rect.width-width)/2,innerWidth-width-12));
+   box.style.maxWidth=`calc(100% - ${left+12}px)`;
+   const preferredTop=saved&&!reposition?saved.top:mobile?Math.max(12,viewHeight-height-16):Math.max(12,Math.min(rect.top>height+16?rect.top-height-8:rect.bottom+8,viewHeight-height-12));
+   const top=Math.max(12,Math.min(preferredTop,viewHeight-box.offsetHeight-12));
+   anchor.current={token:snapshot.token,left,top,width:saved?.width??width,height};
+   setPosition({left,top});
   }
-  const schedule=()=>{if(!frame)frame=requestAnimationFrame(update);};update();window.addEventListener('scroll',schedule,true);window.addEventListener('resize',schedule);window.visualViewport?.addEventListener('resize',schedule);
+  const schedule=()=>{if(!frame)frame=requestAnimationFrame(()=>update(true));};update();window.addEventListener('scroll',schedule,true);window.addEventListener('resize',schedule);window.visualViewport?.addEventListener('resize',schedule);
   return()=>{cancelAnimationFrame(frame);window.removeEventListener('scroll',schedule,true);window.removeEventListener('resize',schedule);window.visualViewport?.removeEventListener('resize',schedule);};
  },[snapshot.token,notice,preview,onDismiss]);
  async function copy(key:CopyFormat){

@@ -1,4 +1,4 @@
-/* Browser verification for homepage 3-card overview, expandable Reading resources, zero/unavailable states, bilingual, and AdminPage isolation. */
+/* Browser verification for homepage inline metadata and reading resource overview, zero/unavailable states, bilingual, and AdminPage isolation. */
 const assert=require('node:assert/strict'),fs=require('node:fs/promises'),path=require('node:path');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
 const root=path.resolve(__dirname,'../../src/cirdc/web/static'),origin='http://home-overview.test';
@@ -50,10 +50,10 @@ async function run(){
     return route.abort();
    });
 
-   // 1. Acceptance values + collapsed by default + expand/collapse on desktop & mobile
+   // 1. Source and resource counts share the same row on desktop; scroll on mobile.
    await page.goto(origin+'/',{waitUntil:'networkidle'});
    const cards=page.locator('.reader-hero .stats .stat');
-   assert.equal(await cards.count(),3);
+   assert.equal(await cards.count(),5);
    assert.equal(await cards.nth(0).locator('span').innerText(),'IEEE 论文');
    assert.equal(await cards.nth(0).locator('strong').innerText(),'7,362,537 篇');
    assert.equal(await cards.nth(1).locator('span').innerText(),'arXiv 论文');
@@ -62,20 +62,19 @@ async function run(){
    assert.equal(await cards.nth(2).locator('strong').innerText(),'3,183 篇');
    assert.equal(await cards.nth(2).locator('small').innerText(),'5 篇全文就绪');
 
-   const toggle=page.locator('.reading-resources-toggle');
-   const panel=page.locator('.reading-resources-panel');
-   assert.equal(await toggle.getAttribute('aria-expanded'),'false');
-   assert.equal(await panel.isVisible(),false);
-   await toggle.click();
-   assert.equal(await toggle.getAttribute('aria-expanded'),'true');
-   assert.equal(await panel.isVisible(),true);
+   const panel=page.locator('.home-overview-stats');
+   assert.equal(await page.locator('.reading-resources-toggle,.reading-resources-panel').count(),0);
+   const tops=await cards.evaluateAll(els=>els.map(el=>Math.round(el.getBoundingClientRect().top)));
+   assert.equal(new Set(tops).size,1);
    assert.equal(await panel.locator('[data-metric="pdf"] .reading-resource-label').innerText(),'IEEE PDF');
    assert.equal(await panel.locator('[data-metric="pdf"] .reading-resource-value').innerText(),'199,598 篇');
-   assert.equal(await panel.locator('[data-metric="pdf"] .reading-resource-meta').innerText(),'覆盖率 2.71% · 分母：7,362,537 篇 IEEE 论文');
+   assert.equal(await panel.locator('[data-metric="pdf"] .reading-resource-meta').innerText(),'覆盖率 2.71%');
    assert.equal(await panel.locator('[data-metric="body"] .reading-resource-label').innerText(),'IEEE 精选正文');
    assert.equal(await panel.locator('[data-metric="body"] .reading-resource-value').innerText(),'42,639 篇');
-   assert.equal(await panel.locator('[data-metric="body"] .reading-resource-meta').innerText(),'覆盖率 21.37% · 分母：199,503 篇精选范围内记录');
-   assert.equal(await panel.locator('[data-metric="body"] .reading-resource-note').innerText(),'仅统计精选范围内的记录。');
+   assert.equal(await panel.locator('[data-metric="body"] .reading-resource-meta').innerText(),'覆盖率 21.37%');
+   assert.match(await panel.locator('[data-metric="body"]').getAttribute('title'),/199,503.*仅统计精选范围内的记录。/);
+   assert.match(await panel.locator('[data-metric="pdf"]').getAttribute('title'),/7,362,537/);
+   assert.match(await page.locator('.app-footer').innerText(),/IEEE、arXiv 与知网硕博论文元数据与阅读资源/);
    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
 
    // Check English switch
@@ -86,13 +85,8 @@ async function run(){
    assert.equal(await cards.nth(2).locator('span').innerText(),'CNKI theses');
    assert.equal(await cards.nth(2).locator('small').innerText(),'5 full texts ready');
    assert.equal(await panel.locator('[data-metric="body"] .reading-resource-label').innerText(),'IEEE curated full text');
-   assert.equal(await panel.locator('[data-metric="body"] .reading-resource-meta').innerText(),'Coverage 21.37% · Denominator: 199,503 curated-scope records');
-   assert.equal(await panel.locator('[data-metric="body"] .reading-resource-note').innerText(),'Counted over curated-scope records only.');
-
-   // Verify toggle button does not wrap onto multiple lines and no horizontal overflow occurs when expanded
-   const toggleLines=await toggle.evaluate(el=>{const w=document.createTreeWalker(el,NodeFilter.SHOW_TEXT);let n,max=0;while((n=w.nextNode())){if(!n.textContent.trim())continue;const r=document.createRange();r.selectNodeContents(n);const c=new Set([...r.getClientRects()].filter(x=>x.width>1).map(x=>Math.round(x.top+x.height/2))).size;if(c>max)max=c;}return max;});
-   assert.equal(toggleLines,1);
-   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+   assert.equal(await panel.locator('[data-metric="body"] .reading-resource-meta').innerText(),'Coverage 21.37%');
+   assert.match(await panel.locator('[data-metric="body"]').getAttribute('title'),/199,503.*Counted over curated-scope records only/);
 
    // Switch back to Chinese for zero & failed checks
    if(await menu.isVisible())await menu.click();
@@ -105,7 +99,6 @@ async function run(){
    assert.equal(await cards.nth(1).locator('strong').innerText(),'0 篇');
    assert.equal(await cards.nth(2).locator('strong').innerText(),'0 篇');
    assert.equal(await cards.nth(2).locator('small').innerText(),'0 篇全文就绪');
-   await page.locator('.reading-resources-toggle').click();
    assert.equal(await panel.locator('[data-metric="pdf"] .reading-resource-value').innerText(),'0 篇');
    assert.match(await panel.locator('[data-metric="pdf"] .reading-resource-meta').innerText(),/0\.00%/);
    assert.equal(await panel.locator('[data-metric="body"] .reading-resource-value').innerText(),'0 篇');
@@ -114,7 +107,6 @@ async function run(){
    // 3. Known counts with invalid/missing denominators -> show counts, omit percentages
    scenario='missing_denom';
    await page.reload({waitUntil:'networkidle'});
-   await page.locator('.reading-resources-toggle').click();
    assert.equal(await panel.locator('[data-metric="pdf"] .reading-resource-value').innerText(),'199,598 篇');
    assert.equal(await panel.locator('[data-metric="pdf"] .reading-resource-meta').innerText(),'覆盖率暂不可用');
    assert.equal(await panel.locator('[data-metric="body"] .reading-resource-value').innerText(),'42,639 篇');
@@ -126,7 +118,6 @@ async function run(){
    assert.equal(await cards.nth(0).locator('strong').innerText(),'暂不可用');
    assert.equal(await cards.nth(1).locator('strong').innerText(),'暂不可用');
    assert.equal(await cards.nth(2).locator('strong').innerText(),'暂不可用');
-   await page.locator('.reading-resources-toggle').click();
    assert.equal(await panel.locator('[data-metric="pdf"] .reading-resource-value').innerText(),'暂不可用');
    assert.equal(await panel.locator('[data-metric="body"] .reading-resource-value').innerText(),'暂不可用');
 

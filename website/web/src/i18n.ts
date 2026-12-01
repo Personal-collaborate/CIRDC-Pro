@@ -1,5 +1,16 @@
 import {useSyncExternalStore} from 'react';
 const messages:Record<string,string>={
+  "Standard 引擎": "Standard engine",
+  "Advanced 引擎": "Advanced engine",
+  "默认使用 Standard 引擎即可，仅在图表复杂或转换问题较多时尝试 Advanced 引擎。": "Use the Standard engine by default. Try the Advanced engine only for complex figures or tables, or frequent conversion issues.",
+  "用 Advanced 引擎重新解析": "Reparse with Advanced engine",
+  "切换到 Advanced 引擎解析版本": "Switch to Advanced engine version",
+  "切换到 Standard 引擎解析版本": "Switch to Standard engine version",
+  "Advanced 引擎解析中…": "Advanced engine parsing…",
+  "重试 Advanced 引擎解析": "Retry Advanced engine parsing",
+  "当前引擎：": "Current engine: ",
+  "Advanced 引擎解析失败，原版本仍可阅读。": "Advanced engine parsing failed. The original version is still available.",
+  "Advanced 引擎解析请求未完成，请重试。": "The Advanced engine request could not be confirmed. Please retry.",
   "知网全文获取请求": "CNKI full-text request",
   "退避中": "Backing off",
   "运行异常": "Degraded",
@@ -1165,4 +1176,11 @@ Object.assign(messages,{
  "覆盖率 {rate} · 分母：{denominator} 篇 IEEE 论文":"Coverage {rate} · Denominator: {denominator} IEEE papers",
  "覆盖率 {rate} · 分母：{denominator} 篇精选范围内记录":"Coverage {rate} · Denominator: {denominator} curated-scope records",
  "覆盖率暂不可用":"Coverage unavailable"
+});
+
+Object.assign(messages,{
+ "IEEE、arXiv 与知网硕博论文元数据与阅读资源":"Metadata and reading resources for IEEE papers, arXiv papers, and CNKI theses",
+ "IEEE 与 arXiv 论文元数据与阅读资源":"Metadata and reading resources for IEEE and arXiv papers",
+ "已索引的元数据记录数":"Indexed metadata records",
+ "覆盖率 {rate}":"Coverage {rate}"
 });

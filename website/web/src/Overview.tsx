@@ -1,9 +1,8 @@
-import React,{useId,useState} from 'react';
+import React from 'react';
 import {t,locale,localizedText} from './i18n';
 import {coverageDisplay} from './resourceCoverage';
 import {buildReadingResourceMetrics,buildSourceStatCards,type CnkiOverviewCount} from './homeOverview';
 import {fmt,time} from './format';
-import Icon from './Icon';
 import type {Index,Overview} from './types';
 
 export type {CnkiOverviewCount};
@@ -30,49 +29,36 @@ export function OverviewCards({overview,compact=false,arxiv,cnki}:{overview?:Ove
 }
 
 export function HomeOverview({overview,arxiv,cnki}:{overview?:Overview;arxiv?:number|null;cnki?:CnkiOverviewCount|null}){
- const [resourcesOpen,setResourcesOpen]=useState(false);
- const panelId=useId();
- const lang=locale();
  const sourceCards=buildSourceStatCards({overview,arxiv,cnki});
- const resourceMetrics=buildReadingResourceMetrics(overview,lang);
- return <>
-  <div className="home-overview-controls">
-   <div className="stats stats-compact" role="group" aria-label={t('数据库概览')} tabIndex={0} style={{'--overview-columns':sourceCards.length} as React.CSSProperties}>
-    {sourceCards.map(card=>{
-     const valueText=card.count!==null?t('{n} 篇',{n:fmt(card.count)}):t('暂不可用');
-     const subText=card.showFulltextLine?(card.fulltextReady!==null&&card.fulltextReady!==undefined?t('{n} 篇全文就绪',{n:fmt(card.fulltextReady)}):t('全文就绪暂不可用')):undefined;
-     return <div className={'stat'+(card.count===null?' is-unavailable':'')} key={card.id}>
-      <span>{t(card.labelKey)}</span>
-      <strong>{valueText}</strong>
-      {subText&&<small>{subText}</small>}
-     </div>;
-    })}
-   </div>
-   <button type="button" className="reading-resources-toggle" aria-expanded={resourcesOpen} aria-controls={panelId} onClick={()=>setResourcesOpen(open=>!open)}>
-    <span>{t('阅读资源')}</span>
-    <Icon name="down" className="disclosure-caret"/>
-   </button>
+ const resourceMetrics=buildReadingResourceMetrics(overview,locale());
+ return <div className="home-overview-controls">
+  <div className="stats stats-compact home-overview-stats" role="group" aria-label={t('数据库概览')} tabIndex={0} style={{'--overview-columns':sourceCards.length+resourceMetrics.length} as React.CSSProperties}>
+   {sourceCards.map(card=>{
+    const valueText=card.count!==null?t('{n} 篇',{n:fmt(card.count)}):t('暂不可用');
+    const subText=card.showFulltextLine?(card.fulltextReady!==null&&card.fulltextReady!==undefined?t('{n} 篇全文就绪',{n:fmt(card.fulltextReady)}):t('全文就绪暂不可用')):undefined;
+    return <div className={'stat'+(card.count===null?' is-unavailable':'')} key={card.id} title={t('已索引的元数据记录数')}>
+     <span>{t(card.labelKey)}</span>
+     <strong>{valueText}</strong>
+     {subText&&<small>{subText}</small>}
+    </div>;
+   })}
+   {resourceMetrics.map(metric=>{
+    const countText=metric.count!==null?t('{n} 篇',{n:fmt(metric.count)}):t('暂不可用');
+    const scopeText=metric.count===null?undefined:metric.rate&&metric.denominator!==null
+     ?(metric.denominatorKind==='ieee'
+      ?t('覆盖率 {rate} · 分母：{denominator} 篇 IEEE 论文',{rate:metric.rate,denominator:fmt(metric.denominator)})
+      :t('覆盖率 {rate} · 分母：{denominator} 篇精选范围内记录',{rate:metric.rate,denominator:fmt(metric.denominator)}))
+     :t('覆盖率暂不可用');
+    const note=localizedText(metric.note_i18n,metric.note||'');
+    const hint=[scopeText,note].filter(Boolean).join(' · ');
+    return <div className={'stat stat-coverage reading-resource-card'+(metric.count===null?' is-unavailable':'')} key={metric.id} data-metric={metric.id} title={hint||undefined}>
+     <span className="reading-resource-label">{t(metric.labelKey)}</span>
+     <strong className="reading-resource-value">{countText}</strong>
+     {scopeText&&<small className="reading-resource-meta">{metric.rate?t('覆盖率 {rate}',{rate:metric.rate}):scopeText}</small>}
+    </div>;
+   })}
   </div>
-  <section id={panelId} className="reading-resources-panel" aria-label={t('阅读资源')} hidden={!resourcesOpen}>
-   <div className="reading-resources-grid">
-    {resourceMetrics.map(metric=>{
-     const countText=metric.count!==null?t('{n} 篇',{n:fmt(metric.count)}):t('暂不可用');
-     const metaText=metric.count===null?undefined:metric.rate&&metric.denominator!==null
-      ?(metric.denominatorKind==='ieee'
-       ?t('覆盖率 {rate} · 分母：{denominator} 篇 IEEE 论文',{rate:metric.rate,denominator:fmt(metric.denominator)})
-       :t('覆盖率 {rate} · 分母：{denominator} 篇精选范围内记录',{rate:metric.rate,denominator:fmt(metric.denominator)}))
-      :t('覆盖率暂不可用');
-     const scopeNote=metric.id==='body'&&metric.note||metric.note_i18n?localizedText(metric.note_i18n,metric.note||''):'';
-     return <article className={'reading-resource-card'+(metric.count===null?' is-unavailable':'')} key={metric.id} data-metric={metric.id}>
-      <span className="reading-resource-label">{t(metric.labelKey)}</span>
-      <strong className="reading-resource-value">{countText}</strong>
-      {metaText&&<small className="reading-resource-meta">{metaText}</small>}
-      {metric.id==='body'&&scopeNote&&<p className="reading-resource-note">{scopeNote}</p>}
-     </article>;
-    })}
-   </div>
-  </section>
- </>;
+ </div>;
 }
 
 export function IndexStatus({index}:{index?:Index}){

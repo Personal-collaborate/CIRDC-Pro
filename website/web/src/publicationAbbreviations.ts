@@ -26,8 +26,10 @@ const fallbackRules:readonly (readonly [string,string])[]=[
 
 export function publicationAbbreviation(value:unknown,map?:PublicationAbbreviations){
  const title=citationText(value);if(!title)return;
- const matched=map?.[publicationLookupKey(title)];
+ const lookupKey=publicationLookupKey(title);
+ const matched=map?.[lookupKey];
  if(typeof matched==='string'&&matched.trim())return matched.trim();
+ if(lookupKey==='access')return 'Access';
  const acronym=/\(([A-Z][A-Z0-9-]{1,12})\)\s*$/u.exec(title);
  if(acronym)return acronym[1];
  const key=title.toLowerCase().replace(/&/gu,'and').replace(/[–—]/gu,' ').replace(/[^a-z0-9]+/gu,' ').trim();
