@@ -120,8 +120,8 @@ Before a runtime transition, establish the exact process, start time, task or
 manifest, profile and checkpoint paths. Inspect the existing status and pending
 exports. Do not use an observation timeout as evidence that the worker stopped.
 
-Prefer leaving a healthy job in its verified environment. When a change requires
-a restart and the user has authorized it, stop gracefully, confirm termination and
+Prefer leaving a healthy job in its verified environment. When an authorized
+change requires a restart, stop gracefully, confirm termination and
 saved progress, then resume the same job or collector manifest/output through
 the new runtime. Preserve existing scope, budgets, attempts and network settings.
 Confirm the new process and advancing progress before claiming recovery.
