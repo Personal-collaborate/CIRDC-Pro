@@ -25,6 +25,8 @@ deployment boundary.
 
 ## Website behavior and deployment
 
+After website frontend/API changes pass website `pytest` and `web/` `npm test && npm run build`, deploy directly using the existing release flow in `.workspace/README.md` and verify the live site, unless the user explicitly asks for preview-only. Public GitHub `git push` still requires explicit user request and the redaction gate.
+
 The browser uses `cirdc web`; see `docs/web.md`. Reader and administrator listeners
 have separate routes and sessions. Use existing queue hooks for metadata writes
 and preserve event versions when acknowledging index updates. Report search
