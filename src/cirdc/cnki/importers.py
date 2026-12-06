@@ -192,16 +192,17 @@ def detect_format(path, text=None, raw_bytes=None):
 
 def parse_refworks(text, ref_prefix):
     """Parse CNKI RefWorks .txt export (RT / SR / A1 / A3 / PB / T1 / CL / YR / K1 / AB / LK / DO)."""
+    lines = [raw_line.strip() for raw_line in text.lstrip('\ufeff').splitlines()]
+    has_rt = any(re.match(r'^RT\s+', line) for line in lines)
     blocks = []
     current = []
-    for raw_line in text.lstrip('\ufeff').splitlines():
-        line = raw_line.strip()
+    for line in lines:
         if re.match(r'^RT\s+', line) and current:
             blocks.append(current)
             current = [line]
         elif line:
             current.append(line)
-        elif current:
+        elif not has_rt and current:
             blocks.append(current)
             current = []
     if current:

@@ -321,3 +321,25 @@ def test_index_backfills_taxonomy_and_refreshes_updates_and_deletes(tmp_path):
         index._upsert_index_row(db, 1, changed, 'c', deleted=True)
         assert not db.execute('SELECT 1 FROM paper_institution_tiers').fetchall()
         assert not db.execute('SELECT 1 FROM paper_ic_tracks').fetchall()
+
+
+def test_refworks_internal_blank_lines_with_rt_headers(tmp_path):
+    rt_payload = (
+        'RT Dissertation/Thesis\r\n'
+        'SR 1\r\n'
+        'A1 张三\r\n'
+        'T1 开关电源芯片研究\r\n'
+        'AB 第一段摘要。\r\n\r\n'
+        'TI TPS5430 第二段以常见缩略词开头。\r\n'
+        'YR 2007\r\n\r\n'
+    )
+    rt_file = tmp_path / 'rt.txt'
+    rt_file.write_text(rt_payload, encoding='utf-8')
+    rt_records = list(importers.iter_records(rt_file))
+    assert len(rt_records) == 1
+    assert rt_records[0][0]['title'] == '开关电源芯片研究'
+
+    rt_less_payload = 'T1 第一篇无RT\nYR 2024\n\nT1 第二篇无RT\nYR 2025\n'
+    rt_less_file = tmp_path / 'rtless.txt'
+    rt_less_file.write_text(rt_less_payload, encoding='utf-8')
+    assert len(list(importers.iter_records(rt_less_file))) == 2
