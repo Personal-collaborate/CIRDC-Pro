@@ -13,6 +13,7 @@ import ReaderLayoutControls,{useReaderLayout} from './ReaderLayoutControls';
 import SelectionCopy from './SelectionCopy';
 import Icon from './Icon';
 import PaperSearchBar from './PaperSearchBar';
+import CrossLinkedVersions from './CrossLinkedVersions';
 import BackToTop from './BackToTop';
 import {PaperPdfLink,PaperSourceLink} from './PaperResourceLinks';
 import {ArxivResources} from './ArxivResources';
@@ -119,6 +120,7 @@ function ArxivDetail(){
     {/^(\d{4}\.\d{4,5}|[a-z][a-z.-]+\/\d{7})$/.test(paper.arxiv_id)&&<PaperSourceLink href={'https://arxiv.org/abs/'+paper.arxiv_id+'v'+version} label={t('arXiv 原文')}/>}
    </div></div>
    <ArxivResources key={version} base={base} state={state} error={statusError} busy={busy} onAcquire={()=>void acquire()} onReload={()=>setPoll(v=>v+1)}/>
+   <CrossLinkedVersions source="arxiv" paperId={paper.paper_id}/>
   </header>
   <div className="detail-grid"><section className="detail-main" aria-label={t('论文内容')}>
    <section className="panel abstract-panel"><div className="section-heading references-heading"><h2><button type="button" className="reference-toggle" aria-label={abstractExpanded?t('收起摘要'):t('展开摘要')} aria-controls="arxiv-abstract" aria-expanded={abstractExpanded} onClick={()=>setAbstractExpanded(v=>!v)}>{t('摘要')}</button></h2></div><div id="arxiv-abstract" hidden={!abstractExpanded}>{paper.abstract?<p className="abstract" data-copy-content="abstract" data-copy-source-html={paper.abstract} data-copy-source-mode="literal" data-copy-preserve-lines><AbstractText value={paper.abstract}/></p>:<p className="muted">{t('元数据未提供摘要。')}</p>}</div></section>

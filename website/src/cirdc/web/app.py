@@ -39,7 +39,7 @@ class SiteDirectory:
         self.config, self.resources, self.catalog = config, resources, arxiv_catalog
         self.cnki_catalog = cnki_catalog
 
-    def ieee(self, numbers):
+    def ieee(self, numbers, *, include_publication=False):
         numbers = [n for n in dict.fromkeys(numbers) if re.fullmatch(r'[0-9]{1,64}', n)]
         if not numbers:
             return {}
@@ -52,6 +52,8 @@ class SiteDirectory:
             year = str(record.get('publicationYear', ''))
             result[str(row['number'])] = {'title': str(record.get('articleTitle') or ''),
                                           'year': int(year) if year.isdigit() else None}
+            if include_publication:
+                result[str(row['number'])]['publication'] = str(record.get('publicationTitle') or '')
         return result
 
     def arxiv(self, paper_id):
@@ -434,8 +436,11 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
         routes.append(Route('/api/search/unified', unified_papers))
         routes += resources.routes()
         from .personal import Archives, Personal, routes as personal_routes
-        personal = Personal(accounts, SiteDirectory(config, resources, arxiv_catalog, cnki_catalog))
+        directory = SiteDirectory(config, resources, arxiv_catalog, cnki_catalog)
+        personal = Personal(accounts, directory)
         routes += personal_routes(personal, Archives(personal, lambda: app), response, body)
+        from .cross_links import routes as cross_link_routes
+        routes += cross_link_routes(arxiv_catalog, directory, response)
         from .agent import AgentAPI
         agent_api = AgentAPI(resources, papers, paper, unified=unified_papers)
         if cnki_catalog is not None:

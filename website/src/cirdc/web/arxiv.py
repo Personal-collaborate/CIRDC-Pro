@@ -37,6 +37,19 @@ def resolve(value):
     return match[1], int(match[2]) if match[2] else None
 
 
+def _submission_date(raw):
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            parsed = parsedate_to_datetime(raw)
+        except (ValueError, TypeError) as error:
+            raise RuntimeError("arxiv_submission_date_invalid") from error
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 # arXiv metadata spells accented Latin letters with TeX macros (``Mart\'in``, ``Dim\v{s}a``), which the
 # index tokenizes as separate words. Accents written as symbols may be braced (``\'{\i}n``) or not.
 SYMBOL_ACCENTS = {"\u0300", "\u0301", "\u0302", "\u0303", "\u0304", "\u0307", "\u0308"}
@@ -183,19 +196,35 @@ class Catalog:
                 else:
                     source = "normalized_metadata"
                 if raw:
-                    try:
-                        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-                    except ValueError:
-                        try:
-                            parsed = parsedate_to_datetime(raw)
-                        except (ValueError, TypeError) as error:
-                            raise RuntimeError("arxiv_submission_date_invalid") from error
-                    if parsed.tzinfo is None:
-                        parsed = parsed.replace(tzinfo=timezone.utc)
-                    dates[str(row["id"])] = (parsed.astimezone(timezone.utc).isoformat(), source)
+                    dates[str(row["id"])] = (_submission_date(raw).isoformat(), source)
         return [{**item, "submitted_at": dates.get(str(item["paper_id"]), (None, None))[0],
                  "submitted_at_source": dates.get(str(item["paper_id"]), (None, None))[1]}
                 for item in items]
+
+    def cross_link_targets(self, identifiers):
+        """Resolve verified arXiv targets in one read-only catalog query."""
+        with self.connection() as cur:
+            cur.execute(
+                "SELECT p.id,p.arxiv_id,p.title,JSON_UNQUOTE(JSON_EXTRACT(p.document,'$.submitted_at')) AS submitted_at,"
+                "v.version_date FROM papers p LEFT JOIN versions v ON v.paper_id=p.id AND v.version=1 "
+                "WHERE p.arxiv_id IN (" + ",".join("%s" for _ in identifiers) + ") AND p.deleted=0",
+                identifiers,
+            )
+            rows = cur.fetchall()
+        result = {}
+        for row in rows:
+            target = {"target_paper_id": str(row["id"]), "target_title": row["title"]}
+            raw = row["submitted_at"]
+            raw = row["version_date"] if raw in (None, "", "null") else raw
+            if raw:
+                try:
+                    date = _submission_date(raw)
+                except RuntimeError:
+                    pass  # An invalid optional date does not make the paper identity unusable.
+                else:
+                    target.update(target_submitted_at=date.isoformat(), target_year=date.year)
+            result[row["arxiv_id"]] = target
+        return result
 
     def index_connection(self):
         db = sqlite3.connect(

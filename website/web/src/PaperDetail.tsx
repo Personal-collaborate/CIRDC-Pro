@@ -16,6 +16,7 @@ import AbstractText from './AbstractText';
 import PaperReferences from './PaperReferences';
 import CitationPanel from './CitationPanel';
 import PaperSearchBar from './PaperSearchBar';
+import CrossLinkedVersions from './CrossLinkedVersions';
 import BackToTop from './BackToTop';
 import {AuthorLinks} from './AuthorSearch';
 import {VenueTags} from './VenueTags';
@@ -116,6 +117,7 @@ export default function PaperDetail({number,back,initialQuery,onSearch}:{number:
    <AuthorLinks references={references} detail/>
    <div className="publication-line detail-publication-line"><VenueTags paper={{kind:p.articleContentType,venue:String(p.publicationNumber||''),venue_series:item.venue_series,publication:p.publicationTitle}}/><p className="publication">{[p.publicationTitle,p.publicationYear,p.publicationDate].filter(Boolean).join(' · ')}</p></div>
    <div className="detail-record-toolbar"><div className="detail-record-actions"><button type="button" className="detail-citation-trigger" aria-label={t('获取引用格式：')+(text(p.articleTitle)||number)} onClick={()=>setCitationOpen(true)}><Icon name="quote"/>{t('引用')}</button><FavoriteButton detail target={{source:'ieee',paperId:number}} title={text(p.articleTitle)||number}/><PaperPdfLink items={item.resources} notice={item.resource_notice} noticeLocales={item.resource_notice_i18n} auto={documentReadyFor===number}/><PaperSourceLink href={'https://ieeexplore.ieee.org/document/'+number} label={t('IEEE Xplore 原文')}/></div><span className="detail-record-id">{t('论文编号')} <code>{number}</code></span></div>
+   <CrossLinkedVersions source="ieee" paperId={number}/>
   </header>
   <div className="detail-grid"><section className="detail-main" aria-label={t('论文内容')}>
    <section className="panel abstract-panel"><div className="section-heading references-heading"><h2><button type="button" className="reference-toggle" aria-label={abstractExpanded?t('收起摘要'):t('展开摘要')} aria-controls={abstractContentId} aria-expanded={abstractExpanded} onClick={()=>setAbstractExpanded(value=>!value)}>{t('摘要')}</button></h2></div><div id={abstractContentId} hidden={!abstractExpanded}><p className="abstract" data-copy-content="abstract" data-copy-source-html={typeof p.abstract==='string'?p.abstract.trim():undefined} data-copy-source-mode="literal" data-copy-preserve-lines><AbstractText value={p.abstract} fallback="—"/></p><MetadataMaintenance key={number} number={number} fetcher={api} onReady={()=>{void api('/api/papers/'+number).then(r=>{if(loadedNumber.current===number)setItem(r.paper);});}}/></div></section>

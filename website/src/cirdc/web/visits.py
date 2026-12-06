@@ -24,6 +24,7 @@ def client_address(scope):
 def tracked_request(scope):
     if scope.get('type')!='http' or scope.get('method')!='GET':return False
     path=scope.get('path','')
+    if re.fullmatch(r'/api/(?:arxiv/)?papers/[^/]+/cross-links',path):return False
     if not (path=='/' or re.fullmatch(r'/papers/[0-9]{1,64}',path)
             or path.startswith('/authors/')
             or re.match(r'^/api/(papers|authors|overview|publications|venues|catalog)(?:/|$)',path)):

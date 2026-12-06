@@ -475,6 +475,17 @@ h1.search-page-title{font-family:var(--font-sans);font-size:26px;font-weight:650
 .detail-record-actions{display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px}
 .detail-record-id{color:var(--theme-faint);font-size:13px}
 .detail-record-id code{color:var(--theme-muted)}
+.cross-linked-versions{
+ max-inline-size:44rem;min-inline-size:0;margin-block-start:1rem;padding:.65rem .85rem;
+ border:1px solid var(--theme-border);border-inline-start:3px solid var(--theme-accent);
+ border-radius:var(--radius);background:var(--theme-surface);overflow-wrap:anywhere;line-height:1.5;
+}
+.cross-linked-versions h2{margin:0 0 .25rem;color:var(--theme-muted);font-size:.78rem;font-weight:650}
+.cross-linked-versions ul{margin:0;padding-inline-start:1rem}
+.cross-linked-versions li+li{margin-block-start:.5rem}
+.cross-linked-versions a{display:inline-block;font-size:.875rem;font-weight:600;text-decoration:underline}
+.cross-linked-title{display:block}
+.cross-linked-versions p{margin:0;color:var(--theme-muted);font-size:.78rem}
 a.detail-pdf-trigger{background:var(--theme-accent);border-color:var(--theme-accent);color:var(--theme-on-accent)}
 a.detail-pdf-trigger:hover{background:var(--theme-accent-hover);border-color:var(--theme-accent-hover)}
 .pdf-unavailable,.pdf-acquisition{display:inline-flex;flex-direction:column;align-items:flex-start;gap:4px;max-width:100%;min-width:0}
