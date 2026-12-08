@@ -214,12 +214,19 @@ def test_author_batch_closes_mysql_before_merge_or_ddl(site, monkeypatch, empty)
 
 
 def test_connection_timeout_journal_and_initialization_cleanup(site, monkeypatch):
-    with closing(settings.connect('search.sqlite')) as reader:
-        assert reader.execute('PRAGMA busy_timeout').fetchone()[0] == 5000
-        assert reader.execute('PRAGMA journal_mode').fetchone()[0] == 'delete'
     with closing(settings.connect('search.sqlite', busy_timeout=30000)) as writer:
         assert writer.execute('PRAGMA busy_timeout').fetchone()[0] == 30000
-        assert writer.execute('PRAGMA journal_mode').fetchone()[0] == 'delete'
+        assert writer.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
+        assert writer.execute('PRAGMA synchronous').fetchone()[0] == 1
+        assert writer.execute('PRAGMA wal_autocheckpoint').fetchone()[0] == 1000
+        assert writer.execute('PRAGMA journal_size_limit').fetchone()[0] == 64 * 1024**2
+        with closing(settings.connect('search.sqlite', read_only=True)) as reader:
+            assert reader.execute('PRAGMA busy_timeout').fetchone()[0] == 5000
+            assert reader.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
+            with pytest.raises(sqlite3.OperationalError, match='readonly'):
+                reader.execute('CREATE TABLE forbidden (value)')
+    with closing(settings.connect('fulltext.sqlite')) as db:
+        assert db.execute('PRAGMA journal_mode').fetchone()[0] == 'delete'
     failure = busy()
     closed = []
     class Broken:

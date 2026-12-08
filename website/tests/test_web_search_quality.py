@@ -113,8 +113,8 @@ def test_one_ieee_match_skips_bm25_in_all_totals_modes(quality_index, monkeypatc
         ])
         db.commit()
 
-    def without_rank(name):
-        db = connect(name)
+    def without_rank(name, **kwargs):
+        db = connect(name, **kwargs)
 
         def authorize(action, table, column, *_):
             if action == sqlite3.SQLITE_READ and (table, column) == ('search', 'rank'):

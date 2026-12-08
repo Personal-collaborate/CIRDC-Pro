@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import shutil
+import sqlite3
 import time
 import threading
 from collections import OrderedDict
@@ -372,7 +373,7 @@ def _search_uncached(params):
     if totals not in ('include', 'defer', 'only'):
         raise ValueError('Invalid totals mode')
     years = validate_year_range(params)
-    with closing(connect('search.sqlite')) as db:
+    with closing(connect('search.sqlite', read_only=True)) as db:
         db.execute('BEGIN')
         meta = metadata(db)
         query = str(params.get('q') or '').strip()
@@ -493,6 +494,36 @@ def public_query(understood):
 _RESULTS = OrderedDict()
 _PENDING = {}
 _RESULT_LOCK = threading.Lock()
+_GENERATION_LOCK = threading.Lock()
+_GENERATION_DB = None
+_GENERATION_IDENTITY = None
+
+
+def _generation():
+    """Compare data_version on the same idle connection across requests."""
+    global _GENERATION_DB, _GENERATION_IDENTITY
+    path = (state_dir() / 'search.sqlite').absolute()
+    with _GENERATION_LOCK:
+        try:
+            stamp = path.stat()
+        except FileNotFoundError:
+            identity = None
+        else:
+            identity = (path, stamp.st_dev, stamp.st_ino)
+        if identity != _GENERATION_IDENTITY:
+            if _GENERATION_DB is not None:
+                _GENERATION_DB.close()
+                _GENERATION_DB = _GENERATION_IDENTITY = None
+            if identity is not None:
+                _GENERATION_DB = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True,
+                                                 timeout=5, check_same_thread=False)
+                _GENERATION_IDENTITY = identity
+        if _GENERATION_DB is None:
+            return None
+        # Finish the statement before releasing the lock. No read snapshot lives
+        # between requests, and a reopened connection starts a new cache epoch.
+        version, = _GENERATION_DB.execute('PRAGMA data_version').fetchone()
+        return _GENERATION_DB, version
 
 
 def search(params):
@@ -502,12 +533,10 @@ def search(params):
     if params.get('totals') == 'only':
         # A count depends on the match set, not the page size, cursor or ordering.
         params = {k: v for k, v in params.items() if k not in ('limit', 'cursor', 'sort')}
-    path = state_dir() / 'search.sqlite'
-    if not path.exists():
+    generation = _generation()
+    if generation is None:
         return _search_uncached(params)
-    snapshot = path.stat()
-    key = (str(path), snapshot.st_dev, snapshot.st_ino, snapshot.st_mtime_ns, snapshot.st_size,
-           json.dumps(params, sort_keys=True, default=str))
+    key = (*generation, json.dumps(params, sort_keys=True, default=str))
     leader = False
     result = None
     with _RESULT_LOCK:
@@ -540,7 +569,7 @@ def search(params):
         else:
             result = future.result(timeout=6)
     # Never cache health/coverage timestamps, and do not let a caller mutate a shared page.
-    with closing(connect('search.sqlite')) as db:
+    with closing(connect('search.sqlite', read_only=True)) as db:
         current = metadata(db)
     try:
         stale = time.time() - datetime.fromisoformat(current['checked_at']).timestamp() > 120

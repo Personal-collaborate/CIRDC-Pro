@@ -227,7 +227,7 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
                     if name == 'kind' and value == 'Journals' and item[name] in ('Early Access Articles', 'Magazines'):
                         continue
                     if name == 'venue' and value and value != str(item[name]):
-                        with closing(connect('search.sqlite')) as index_db:
+                        with closing(connect('search.sqlite', read_only=True)) as index_db:
                             matches = index_db.execute('SELECT 1 FROM venue_members WHERE series=? AND member=? AND kind=?',
                                                        (value, str(item[name]), item['kind'])).fetchone()
                         if matches:
@@ -323,7 +323,7 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
         return venues_cache.response(request, build)
 
     def overview(request):
-        with closing(connect('search.sqlite')) as db:
+        with closing(connect('search.sqlite', read_only=True)) as db:
             value = {**metadata(db), 'year_range': publication_year_range(db)}
         summary = value.get('overview')
         method = getattr(resources, 'coverage', None)

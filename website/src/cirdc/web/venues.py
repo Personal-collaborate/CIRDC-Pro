@@ -1,9 +1,8 @@
 """Generic, read-only publication-series resolution for browser queries."""
 import re
-import sqlite3
 import time
 from contextlib import closing
-from .settings import state_dir
+from .settings import connect
 
 
 def parse_venue_any(value):
@@ -42,8 +41,7 @@ def attach_series(items):
     numbers = list(dict.fromkeys(number for _, _, number in references if number))
     if not numbers:
         return
-    path = state_dir() / 'search.sqlite'
-    with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
+    with closing(connect('search.sqlite', read_only=True)) as db:
         started = time.monotonic()
         db.set_progress_handler(lambda: int(time.monotonic() - started > 3), 10000)
         rows = db.execute('SELECT kind,member,series FROM venue_members WHERE member IN ('

@@ -148,7 +148,7 @@ def create_demo(database, data=DATA, state=None):
     sample = manifest['reading_sample']
     sample_base = f"/api/arxiv/papers/{sample['paper_id']}/versions/{sample['version']}"
     # Only this standalone process uses the subset index. No application configuration is loaded.
-    index.connect = lambda name: connect(database)
+    index.connect = lambda _name, **_options: connect(database)
     ieee = {p['number']: p for p in seed['ieee']}
 
     def missing(code='demo_resource_not_packaged', status=404):

@@ -508,8 +508,8 @@ def search_body(params):
     key = hashlib.sha256(json.dumps({k: str(v) for k, v in sorted(params.items()) if k not in ('cursor', 'totals')},
                                     sort_keys=True).encode()).hexdigest()[:16]
     relevance = view == 'top' or order == 'relevance'
-    with closing(connect('search.sqlite')) as db:
-        db.execute('ATTACH DATABASE ? AS ft', (str(path()),))
+    with closing(connect('search.sqlite', read_only=True)) as db:
+        db.execute('ATTACH DATABASE ? AS ft', (path().absolute().as_uri() + '?mode=ro',))
         db.execute('BEGIN')
         meta = index_metadata(db)
         started = time.monotonic()

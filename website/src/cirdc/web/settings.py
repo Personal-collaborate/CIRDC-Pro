@@ -110,19 +110,31 @@ def sqlite_transaction(db, phase, action):
     return retry_database(phase, attempt, rollback=db.rollback)
 
 
-def connect(name, busy_timeout=5000):
+def connect(name, busy_timeout=5000, *, read_only=False):
     path = state_dir() / name
     busy_timeout = max(0, int(busy_timeout))
-    db = sqlite3.connect(path, timeout=busy_timeout / 1000)
+    target = path.absolute().as_uri() + '?mode=ro' if read_only else path
+    db = sqlite3.connect(target, uri=read_only, timeout=busy_timeout / 1000)
     try:
-        path.chmod(0o600)
+        if not read_only:
+            path.chmod(0o600)
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA busy_timeout=' + str(busy_timeout))
-        db.execute('PRAGMA journal_mode=DELETE')
+        if not read_only:
+            if name == 'search.sqlite':
+                if db.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
+                    raise RuntimeError('Search index requires SQLite WAL mode')
+                db.execute('PRAGMA synchronous=NORMAL')
+                db.execute('PRAGMA wal_autocheckpoint=1000')
+                db.execute('PRAGMA journal_size_limit=67108864')
+            else:
+                db.execute('PRAGMA journal_mode=DELETE')
         if name == 'search.sqlite':
-            db.execute('PRAGMA synchronous=NORMAL')
             db.execute('PRAGMA cache_size=-131072')
             db.execute('PRAGMA temp_store=MEMORY')
+            if read_only:
+                started = time.monotonic()
+                db.set_progress_handler(lambda: int(time.monotonic() - started > 6), 10000)
     except BaseException:
         cleanup(db, 'close')
         raise

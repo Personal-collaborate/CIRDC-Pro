@@ -28,8 +28,8 @@ def test_deferred_and_count_only_use_the_exact_same_match_set(website, params):
 def test_deferred_page_never_counts_and_count_only_never_reads_a_page(website, monkeypatch):
     queries = []
     original = index.connect
-    def traced(name):
-        db = original(name)
+    def traced(name, **kwargs):
+        db = original(name, **kwargs)
         db.set_trace_callback(queries.append)
         return db
     monkeypatch.setattr(index, 'connect', traced)

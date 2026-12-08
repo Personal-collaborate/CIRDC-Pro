@@ -238,7 +238,7 @@ def find_authors(params):
     from .index import metadata
     query = str(params.get('q') or '').strip()
     size = max(1, min(50, int(params.get('limit', 20))))
-    with closing(connect('search.sqlite')) as db:
+    with closing(connect('search.sqlite', read_only=True)) as db:
         meta = metadata(db)
         started = time.monotonic()
         db.set_progress_handler(lambda: int(time.monotonic() - started > 5), 10000)
@@ -264,7 +264,7 @@ def find_authors(params):
 def get_author(source, identifier):
     if source != 'ieee' or not identifier or len(identifier) > 128:
         raise ValueError('Invalid source author reference')
-    with closing(connect('search.sqlite')) as db:
+    with closing(connect('search.sqlite', read_only=True)) as db:
         return summary(db, source + ':' + str(identifier))
 
 
@@ -274,7 +274,7 @@ def attach_author_references(items):
         return
     numbers = list(dict.fromkeys(str(item['number']) for item in items))
     references = {number: [] for number in numbers}
-    with closing(connect('search.sqlite')) as db:
+    with closing(connect('search.sqlite', read_only=True)) as db:
         for offset in range(0, len(numbers), 100):
             chunk = numbers[offset:offset + 100]
             rows = db.execute('SELECT d.number,a.ordinal,a.identity_key,a.name FROM docs d '

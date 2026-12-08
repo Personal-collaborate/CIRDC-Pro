@@ -52,7 +52,7 @@ def top(params):
     query = str(params.get('q') or '').strip()
     if len(query) > 200:
         raise ValueError('Search is limited to 200 characters')
-    with closing(connect('search.sqlite')) as db:
+    with closing(connect('search.sqlite', read_only=True)) as db:
         db.execute('BEGIN')
         meta = metadata(db)
         started = time.monotonic()
