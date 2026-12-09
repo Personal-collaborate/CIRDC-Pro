@@ -6,7 +6,8 @@ import uuid
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from .model import aliases, checksum, compatible_identity, encode, merge_document, normalize
+from .model import (PaperIdentityError, aliases, checksum, compatible_identity, connector_title_variant,
+                    encode, merge_document, normalize, thesis_identity_key)
 from .quality import classify_abstract_state
 from .schema import connection, inspect
 
@@ -90,18 +91,37 @@ class Store:
         candidates = {}
         for kind, value in aliases(doc):
             if kind == 'dedup_fingerprint':
-                rows = self.query(f'SELECT * FROM {self.table} WHERE dedup_fingerprint=%s', (value,))
+                rows = self.query(f'SELECT * FROM {self.table} WHERE dedup_fingerprint=%s AND deleted=0', (value,))
                 rows = [row for row in rows if compatible_identity(json.loads(row['document']), doc)]
             else:
                 rows = self.query(f'SELECT p.* FROM {self.table} p JOIN paper_aliases a ON p.id=a.paper_id '
-                                  'WHERE a.alias_kind=%s AND a.alias_value=%s', (kind, value))
+                                  'WHERE a.alias_kind=%s AND a.alias_value=%s AND p.deleted=0', (kind, value))
                 if kind == 'cnki_id':
-                    rows += self.query(f'SELECT * FROM {self.table} WHERE cnki_id=%s', (value,))
+                    rows += self.query(f'SELECT * FROM {self.table} WHERE cnki_id=%s AND deleted=0', (value,))
             for row in rows:
                 candidates[row['id']] = row
         if len(candidates) > 1:
-            raise ValueError('ambiguous_paper_aliases')
+            raise PaperIdentityError('ambiguous_paper_aliases', paper_ids=candidates)
         return next(iter(candidates.values()), None)
+
+    def import_identity(self, doc):
+        key = thesis_identity_key(doc)
+        if not key or not doc.get('advisors'):
+            return doc
+        rows = self.query(f'SELECT id,document FROM {self.table} WHERE author=%s AND institution=%s '
+                          'AND degree_year=%s AND degree=%s AND deleted=0', key)
+        candidates = {row['id']: previous for row in rows
+                      if connector_title_variant(previous := json.loads(row['document']), doc)}
+        if not candidates:
+            return doc
+        known = self.find_document(doc)
+        if not known:
+            raise PaperIdentityError('possible_duplicate_paper', paper_ids=candidates)
+        previous = candidates.get(known['id'])
+        if previous and doc['cnki_id'].startswith('CNKI:') and known['cnki_id'] != doc['cnki_id']:
+            # A manually redirected fallback identity should merge with its existing shard record on replay.
+            return {**doc, **{key: previous[key] for key in ('cnki_id', 'title', 'dedup_fingerprint')}}
+        return doc
 
     def register_aliases(self, paper_id, doc):
         for kind, value in aliases(doc):
@@ -110,7 +130,7 @@ class Store:
             existing = self.query('SELECT paper_id FROM paper_aliases WHERE alias_kind=%s AND alias_value=%s',
                                   (kind, value))
             if existing and existing[0]['paper_id'] != paper_id:
-                raise ValueError('paper_alias_conflict')
+                raise PaperIdentityError('paper_alias_conflict', paper_ids=(existing[0]['paper_id'], paper_id))
             if not existing:
                 self.query('INSERT INTO paper_aliases(alias_kind,alias_value,paper_id) VALUES (%s,%s,%s)',
                            (kind, value, paper_id))
@@ -174,18 +194,19 @@ class Store:
         if paper_id is not None:
             rows = self.query(f'SELECT * FROM {self.table} WHERE id=%s', (paper_id,))
         elif cnki_id:
-            rows = self.query(f'SELECT * FROM {self.table} WHERE cnki_id=%s', (cnki_id,))
+            rows = self.query(f'SELECT * FROM {self.table} WHERE cnki_id=%s AND deleted=0', (cnki_id,))
             if not rows:
                 rows = self.query(f'SELECT p.* FROM {self.table} p JOIN paper_aliases a ON p.id=a.paper_id '
-                                  'WHERE a.alias_value=%s', (cnki_id,))
+                                  'WHERE a.alias_value=%s AND p.deleted=0', (cnki_id,))
         elif filename:
             rows = self.query(f'SELECT p.* FROM {self.table} p JOIN paper_aliases a ON p.id=a.paper_id '
-                              "WHERE a.alias_kind IN ('kns_filename','doi_slug') AND a.alias_value=%s", (filename.lower(),))
+                              "WHERE a.alias_kind IN ('kns_filename','doi_slug') AND a.alias_value=%s AND p.deleted=0",
+                              (filename.lower(),))
         else:
             return None
         ids = {row['id'] for row in rows}
         if len(ids) > 1:
-            raise ValueError('ambiguous_paper_aliases')
+            raise PaperIdentityError('ambiguous_paper_aliases', paper_ids=ids)
         if not rows:
             return None
         row = rows[0]

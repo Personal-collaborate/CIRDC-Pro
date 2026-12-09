@@ -12,7 +12,8 @@ from pathlib import Path
 from .ic_taxonomy import INSTITUTION_TIERS, _INSTITUTIONS, _INSTITUTES
 from .importers import iter_records
 from .layout import metadata_root
-from .model import aliases, compatible_identity, encode, merge_document, normalize, split_list
+from .model import (PaperIdentityError, aliases, compatible_identity, connector_title_variant,
+                    encode, merge_document, normalize, split_list, thesis_identity_key)
 
 
 def _ic_me28_cas_unit_scopes():
@@ -297,12 +298,15 @@ class RecordMerger:
     def __init__(self, records):
         self.records = records
         self.lookup = {}
+        self.theses = {}
         for ordinal, doc in enumerate(records):
             self._index(ordinal, doc)
 
     def _index(self, ordinal, doc):
         for key in aliases(doc):
             self.lookup.setdefault(key, set()).add(ordinal)
+        if key := thesis_identity_key(doc):
+            self.theses.setdefault(key, set()).add(ordinal)
 
     def add(self, incoming):
         matches = set()
@@ -312,11 +316,14 @@ class RecordMerger:
                     continue
                 matches.add(ordinal)
         if len(matches) > 1:
-            raise ValueError('ambiguous_paper_aliases')
+            raise PaperIdentityError('ambiguous_paper_aliases')
         if matches:
             ordinal = matches.pop()
             self.records[ordinal] = merge_document({'document': self.records[ordinal]}, {'document': incoming})
         else:
+            if any(connector_title_variant(self.records[ordinal], incoming)
+                   for ordinal in self.theses.get(thesis_identity_key(incoming), ())):
+                raise PaperIdentityError('possible_duplicate_paper')
             ordinal = len(self.records)
             self.records.append(incoming)
         self._index(ordinal, incoming)
@@ -328,7 +335,7 @@ def merge_records(records, incoming):
 
 
 def stage_batch(config, source, shard_id, items, *, expected_total=None, fmt='auto',
-                allow_short_batch=False, short_reason=None, return_batch=False):
+                allow_short_batch=False, short_reason=None, return_batch=False, prepare_document=None):
     """Stage a numbered export, optionally returning its ledger entry with the snapshot."""
     if isinstance(items, str):
         if not re.fullmatch(r'\d+-\d+', items):
@@ -379,7 +386,8 @@ def stage_batch(config, source, shard_id, items, *, expected_total=None, fmt='au
             item = normalize(raw, source=detected, raw_ref=raw_ref, raw_hash=raw_hash)
             if item['db_code'] != shard['db_code'] or (item['document']['degree_year'] or 0) != shard['year']:
                 raise ValueError('batch_shard_mismatch')
-            documents.append(item['document'])
+            doc = item['document']
+            documents.append(prepare_document(doc) if prepare_document else doc)
         count = len(documents)
         declared = end - start + 1
         if count > declared or count == 0 or (count < declared and end != total and not allow_short_batch):
@@ -442,7 +450,8 @@ def classify_record_shard(doc):
     return f'{db_code}/ADHOC/default/{year:04d}'
 
 
-def route_export(config, source, *, fmt='auto', allow_short_batch=False, short_reason=None):
+def route_export(config, source, *, fmt='auto', allow_short_batch=False, short_reason=None,
+                 prepare_document=None):
     source = Path(source)
     match = PRECISE_BATCH_RE.match(source.name)
     if match:
@@ -455,7 +464,8 @@ def route_export(config, source, *, fmt='auto', allow_short_batch=False, short_r
         shard_id = f'{match["db"].upper()}/{scope_type}/{scope_key}/{match["year"]}'
         snapshot, batch = stage_batch(config, source, shard_id, (int(match['start']), int(match['end'])),
                                       expected_total=int(match['total']), fmt=fmt, return_batch=True,
-                                      allow_short_batch=allow_short_batch, short_reason=short_reason)
+                                      allow_short_batch=allow_short_batch, short_reason=short_reason,
+                                      prepare_document=prepare_document)
         return {'mode': 'precise_batch', 'shards': [shard_id], 'records': batch['parsed_records'],
                 'coverage': snapshot['coverage']}
 
@@ -470,6 +480,7 @@ def route_export(config, source, *, fmt='auto', allow_short_batch=False, short_r
     if not groups:
         raise ValueError('empty_export')
     with writer_lock(config):
+        prepare_groups(groups, prepare_document)
         for shard_id, docs in sorted(groups.items()):
             shard = shard_key(shard_id)
             path = safe_path(config, relative_path(shard_id))
@@ -504,6 +515,16 @@ def route_export(config, source, *, fmt='auto', allow_short_batch=False, short_r
             coverage(snapshot)
             write(config, snapshot)
     return {'mode': 'auto_route', 'shards': sorted(groups), 'records': sum(map(len, groups.values()))}
+
+
+def prepare_groups(groups, prepare_document):
+    """Check all records from one export before publishing its routed shards."""
+    batch = RecordMerger([])
+    for docs in groups.values():
+        for ordinal, doc in enumerate(docs):
+            if prepare_document:
+                docs[ordinal] = doc = prepare_document(doc)
+            batch.add(doc)
 
 
 def status(config, shard_id=None):

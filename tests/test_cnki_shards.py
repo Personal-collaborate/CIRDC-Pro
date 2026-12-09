@@ -362,6 +362,93 @@ def test_conflicting_strong_identifiers_do_not_merge_by_fingerprint(config, tmp_
                 store.upsert(model.normalize(record(kns_filename='b0002.nh', doi=DOI), source='jsonl', raw_ref='test', raw_hash='b'), 'b')
     finally:
         store.close()
+
+
+def title_variant(connector, **fields):
+    return {**record(advisors=['导师甲', '导师乙']),
+            'title': f'芯片物理设计{connector}可靠性分析', **fields}
+
+
+@pytest.mark.parametrize('first_connector', ['与', '及'])
+def test_import_flags_unresolved_connector_variant_before_routing(config, tmp_path, first_connector):
+    canonical = title_variant('及', doi=DOI, clc_codes=['TN40'])
+    fallback = title_variant('与', clc_codes=['TN42'])
+    first, second = (fallback, canonical) if first_connector == '与' else (canonical, fallback)
+    pipeline.ingest_export_local(config, export_file(tmp_path, [first]))
+    before = {path: shards.safe_path(config, path).read_bytes() for path, _ in shards.snapshots(config)}
+    with pytest.raises(model.PaperIdentityError, match='possible_duplicate_paper') as conflict:
+        pipeline.ingest_export_local(config, export_file(tmp_path, [second], 'other.jsonl'))
+    assert conflict.value.paper_ids == (1,)
+    assert len(local_rows(config)) == 1
+    assert {path: shards.safe_path(config, path).read_bytes() for path, _ in shards.snapshots(config)} == before
+
+
+def test_batch_preflight_checks_variants_across_new_shards(config, tmp_path):
+    source = export_file(tmp_path, [
+        title_variant('与', clc_codes=['TN40']),
+        title_variant('及', doi=DOI, clc_codes=['TN42']),
+    ])
+    with pytest.raises(model.PaperIdentityError, match='possible_duplicate_paper'):
+        pipeline.ingest_export_local(config, source)
+    assert list(shards.snapshots(config)) == []
+    assert local_rows(config) == []
+
+
+@pytest.mark.parametrize('other', [
+    title_variant('及', doi=DOI, advisors=['另一位导师'], clc_codes=['TN40']),
+    title_variant('及', doi=DOI, advisors=[], clc_codes=['TN40']),
+    title_variant('及', doi=DOI, author='另一位作者', clc_codes=['TN40']),
+])
+def test_title_variant_requires_matching_advisors_and_thesis_identity(config, tmp_path, other):
+    source = export_file(tmp_path, [title_variant('与', clc_codes=['TN40']), other])
+    pipeline.ingest_export_local(config, source)
+    assert len(local_rows(config)) == 2
+
+
+def test_redirected_fallback_replays_in_canonical_shard(config, tmp_path):
+    canonical = title_variant('及', doi=DOI, clc_codes=['TN40'])
+    fallback = title_variant('与', clc_codes=['TN40'])
+    pipeline.ingest_export_local(config, export_file(tmp_path, [canonical]))
+    weak = model.normalize(fallback, source='jsonl', raw_ref='test', raw_hash='test')['document']
+    original = local_rows(config)[0]
+    store = LocalStore(config)
+    try:
+        with store.transaction():
+            store.register_aliases(original['id'], weak)
+    finally:
+        store.close()
+    replay = export_file(tmp_path, [fallback], 'old.jsonl')
+    for _ in range(2):
+        pipeline.ingest_export_local(config, replay)
+    assert [(r['id'], r['title'], r['doi']) for r in local_rows(config)] == [
+        (original['id'], canonical['title'], DOI),
+    ]
+    assert len(local_rows(config, 'paper_files')) == 1
+
+
+def test_enrich_exposes_doi_alias_conflict_before_writing(config, tmp_path, monkeypatch, capsys):
+    from cirdc.cnki import __main__ as cli
+
+    # Seed an already persisted pair with distinct strong identities. Today the first still omits its DOI.
+    source = export_file(tmp_path, [
+        title_variant('与', kns_filename='first.nh'),
+        title_variant('及', doi=DOI, kns_filename='second.nh'),
+    ])
+    pipeline.import_local(config, source)
+    old, new = local_rows(config)
+    patch = tmp_path / 'patch.json'
+    patch.write_text(json.dumps({
+        'paper_id': old['id'], 'cnki_id': old['cnki_id'],
+        'fields': {'doi': DOI, 'abstract': 'A complete abstract.', 'abstract_state': 'complete'},
+    }))
+    monkeypatch.setattr(cli, 'load', lambda *_args, **_kwargs: config)
+    assert cli.main(['--config', 'private.json', 'enrich-local', str(patch)]) == 1
+    diagnostic = json.loads(capsys.readouterr().err)
+    assert diagnostic == {'status': 'failed', 'code': 'ambiguous_paper_aliases',
+                          'message': 'ambiguous_paper_aliases', 'exception_type': 'PaperIdentityError',
+                          'paper_ids': [old['id'], new['id']]}
+    assert local_rows(config) == [old, new]
+    assert not list(Path(config['raw_root']).glob('metadata/.evidence/enrich/**/*patch.json'))
     assert len(local_rows(config)) == 2
 
 

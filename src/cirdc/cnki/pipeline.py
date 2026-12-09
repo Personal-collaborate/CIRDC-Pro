@@ -7,7 +7,7 @@ from pathlib import Path
 from . import export, index, references, shards
 from .importers import iter_records
 from .layout import metadata_root
-from .model import checksum, encode, merge_document, normalize, split_list
+from .model import PaperIdentityError, checksum, encode, merge_document, normalize, split_list
 from .store import LocalStore
 
 
@@ -29,7 +29,7 @@ def _item(doc):
                      trust_abstract_state=True)
 
 
-def _archive(config, target, fmt):
+def _archive(config, target, fmt, prepare_document=None):
     """Keep legacy imports as deterministic ADHOC shard snapshots."""
     files = _collect_files(target)
     count = 0
@@ -49,6 +49,7 @@ def _archive(config, target, fmt):
                 count += 1
             if not groups:
                 raise ValueError('empty_export')
+            shards.prepare_groups(groups, prepare_document)
             for shard_id, docs in groups.items():
                 shard = shards.shard_key(shard_id)
                 ref = (f'metadata/.evidence/batches/{shard["db_code"]}/'
@@ -223,25 +224,36 @@ def seed_shards_mysql(store, preset='ic-core', *, page_size=50, sync=True):
 
 
 def ingest_export_local(config, source, fmt='auto', *, allow_short_batch=False, short_reason=None):
-    routed = shards.route_export(config, source, fmt=fmt, allow_short_batch=allow_short_batch, short_reason=short_reason)
+    store = LocalStore(config)
+    try:
+        routed = shards.route_export(config, source, fmt=fmt, allow_short_batch=allow_short_batch,
+                                     short_reason=short_reason, prepare_document=store.import_identity)
+    finally:
+        store.close()
     return {**sync_local(config), 'routing': routed, 'imported': routed['records']}
 
 
 def ingest_export_mysql(store, source, fmt='auto', *, allow_short_batch=False, short_reason=None,
                         reindex=True, publish_jsonl=True):
-    routed = shards.route_export(store.config, source, fmt=fmt,
-                                  allow_short_batch=allow_short_batch, short_reason=short_reason)
+    with store.transaction():
+        routed = shards.route_export(store.config, source, fmt=fmt, allow_short_batch=allow_short_batch,
+                                     short_reason=short_reason, prepare_document=store.import_identity)
     synced = sync_mysql(store, reindex=reindex, publish_jsonl=publish_jsonl)
     return {**synced, 'routing': routed, 'imported': routed['records']}
 
 
 def import_local(config, target, fmt='auto'):
-    files, imported = _archive(config, target, fmt)
+    store = LocalStore(config)
+    try:
+        files, imported = _archive(config, target, fmt, store.import_identity)
+    finally:
+        store.close()
     return {**sync_local(config), 'files': files, 'imported': imported, 'errors': []}
 
 
 def import_mysql(store, target, fmt='auto', *, reindex=True, publish_jsonl=True):
-    files, imported = _archive(store.config, target, fmt)
+    with store.transaction():
+        files, imported = _archive(store.config, target, fmt, store.import_identity)
     return {**sync_mysql(store, reindex=reindex, publish_jsonl=publish_jsonl),
             'files': files, 'imported': imported, 'errors': 0}
 
@@ -301,7 +313,7 @@ def _enrich(store, source):
     # Validate every target before accepting a multi-record patch transaction.
     for patch in patches:
         paper = store.paper(patch.get('cnki_id'), paper_id=patch.get('paper_id'))
-        if not paper:
+        if not paper or paper['deleted']:
             raise ValueError('unknown_enrich_paper')
         if paper['id'] in targets:
             raise ValueError('duplicate_enrich_target')
@@ -311,7 +323,8 @@ def _enrich(store, source):
         if patch.get('paper_id') and patch.get('cnki_id'):
             alternate = store.paper(patch['cnki_id'])
             if not alternate or alternate['id'] != paper['id']:
-                raise ValueError('enrich_identity_conflict')
+                ids = (paper['id'], alternate['id']) if alternate else (paper['id'],)
+                raise PaperIdentityError('enrich_identity_conflict', paper_ids=ids)
         for member in store.query('SELECT path FROM paper_files WHERE paper_id=%s', (paper['id'],)):
             actual = hashlib.sha256(shards.safe_path(store.config, member['path']).read_bytes()).hexdigest()
             manifest = store.query('SELECT sha256 FROM manifests WHERE path=%s', (member['path'],))
@@ -329,7 +342,12 @@ def _enrich(store, source):
             if 'abstract_state' in fields:
                 raw['abstract_state'] = fields['abstract_state']
         ref = f'metadata/.evidence/enrich/{paper["id"]}/{digest[:12]}_patch.json'
-        prepared.append(normalize(raw, source='enrich', raw_ref=ref, raw_hash=digest))
+        item = normalize(raw, source='enrich', raw_ref=ref, raw_hash=digest)
+        matched = store.find_document(item['document'])
+        if not matched or matched['id'] != paper['id']:
+            ids = (paper['id'], matched['id']) if matched else (paper['id'],)
+            raise PaperIdentityError('enrich_identity_conflict', paper_ids=ids)
+        prepared.append(item)
     for item in prepared:
         path = shards.safe_path(store.config, item['raw_ref'])
         shards.atomic_bytes(path, payload)

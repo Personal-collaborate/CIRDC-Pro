@@ -11,7 +11,7 @@ from . import export, index, pipeline, references, shards
 from .config import load, local_path
 from .importers import SUPPORTED_FORMATS
 from .layout import atomic_json, metadata_root
-from .model import encode
+from .model import PaperIdentityError, encode
 from .pipeline import import_local, import_mysql
 from .probe import probe_endpoints
 from .schema import connection, initialize, inspect
@@ -22,6 +22,8 @@ def _diagnostic(exc):
     result = {'exception_type': type(exc).__name__}
     if isinstance(exc, ValueError):
         result['message'] = str(exc)[:500]
+    if isinstance(exc, PaperIdentityError) and exc.paper_ids:
+        result['paper_ids'] = exc.paper_ids
     return result
 
 

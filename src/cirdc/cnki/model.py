@@ -455,3 +455,39 @@ def compatible_identity(old, incoming):
             if old[key] != incoming[key]:
                 return False
     return True
+
+
+class PaperIdentityError(ValueError):
+    def __init__(self, code, *, paper_ids=()):
+        super().__init__(code)
+        self.code = code
+        self.paper_ids = tuple(sorted(set(paper_ids)))
+
+
+def thesis_identity_key(doc):
+    """Require the full bibliographic tuple before comparing title variants."""
+    author, institution, year, degree = (doc.get(key) for key in
+                                         ('author', 'institution', 'degree_year', 'degree'))
+    if author and institution and year and degree in ('master', 'doctoral'):
+        return author, institution, year, degree
+    return None
+
+
+def connector_title_variant(old, incoming):
+    """Flag a narrow title variant for review when one identity is provisional."""
+    key = thesis_identity_key(incoming)
+    advisors = set(split_list(incoming.get('advisors')))
+    if not key or thesis_identity_key(old) != key or not advisors or advisors != set(split_list(old.get('advisors'))):
+        return False
+    if not compatible_identity(old, incoming):
+        return False
+    provisional = [doc.get('cnki_id', '').startswith('CNKI:')
+                   and not any(doc.get(field) for field in ('kns_filename', 'doi', 'doi_slug'))
+                   for doc in (old, incoming)]
+    if provisional[0] == provisional[1]:
+        return False
+    left, right = (clean_text(doc.get('title')) for doc in (old, incoming))
+    if len(left) != len(right):
+        return False
+    differences = [(a, b) for a, b in zip(left, right) if a != b]
+    return differences in ([('与', '及')], [('及', '与')])
