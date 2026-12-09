@@ -203,7 +203,7 @@ def matching_keys(db, query, unidentified=False):
     return sql, args
 
 
-def add_filter(db, params, clauses, args):
+def add_filter(db, params, clauses, args, *, exact_identifier=False):
     source = params.get('author_source') or 'ieee'
     author_id = str(params.get('author_id') or '').strip()
     if source != 'ieee' or len(author_id) > 128:
@@ -212,7 +212,11 @@ def add_filter(db, params, clauses, args):
         clauses.append('d.id IN (SELECT doc_id FROM paper_authors WHERE identity_key=?)')
         args.append(source + ':' + author_id)
         return True
-    if params.get('field') == 'authors' and str(params.get('q') or '').strip():
+    if exact_identifier and params.get('author_unidentified') == '1':
+        clauses.append('EXISTS (SELECT 1 FROM paper_authors a JOIN author_entities e ON e.identity_key=a.identity_key '
+                       'WHERE a.doc_id=d.id AND e.identified=0)')
+        return True
+    if not exact_identifier and params.get('field') == 'authors' and str(params.get('q') or '').strip():
         sql, values = matching_keys(db, str(params['q']), params.get('author_unidentified') == '1')
         clauses.append('d.id IN (SELECT doc_id FROM paper_authors WHERE identity_key IN (' + sql + '))')
         args.extend(values)

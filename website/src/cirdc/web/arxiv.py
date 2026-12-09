@@ -17,7 +17,9 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-IDENTIFIER = re.compile(r"(\d{4}\.\d{4,5}|[a-z][a-z.-]+/\d{7})(?:v([1-9]\d*))?\Z")
+from .query import ARXIV_IDENTIFIER as IDENTIFIER
+from .query import arxiv_doi_identifier, strip_identifier_wrappers
+
 # Archives whose subject classes are written ARCHIVE.CLASS; filtering by one matches every class.
 ARCHIVES = frozenset(("astro-ph", "cond-mat", "cs", "econ", "eess", "math", "nlin", "physics", "q-bio", "q-fin", "stat"))
 
@@ -25,12 +27,15 @@ ARCHIVES = frozenset(("astro-ph", "cond-mat", "cs", "econ", "eess", "math", "nli
 def resolve(value):
     from urllib.parse import unquote, urlsplit
 
-    value = value.strip().removeprefix("arXiv:")
+    value = strip_identifier_wrappers(value)
+    if doi := arxiv_doi_identifier(value):
+        return doi
+    value = re.sub(r"^arxiv:\s*", "", value.lower())
     if "://" in value:
         url = urlsplit(value)
-        if url.hostname not in ("arxiv.org", "export.arxiv.org"):
+        if url.scheme not in ("http", "https") or url.hostname not in ("arxiv.org", "www.arxiv.org", "export.arxiv.org"):
             raise ValueError("invalid_identifier")
-        value = re.sub(r"^/(?:abs|pdf|src|html)/", "", unquote(url.path)).removesuffix(".pdf")
+        value = re.sub(r"^/(?:abs|pdf|src|html)/", "", unquote(url.path).lower()).removesuffix(".pdf")
     match = IDENTIFIER.fullmatch(value)
     if not match:
         raise ValueError("invalid_identifier")
@@ -317,7 +322,7 @@ class Catalog:
                 raise ValueError("invalid_cursor") from None
         exact_id = None
         requested_version = None
-        if field == "all" and query.strip():
+        if query.strip():
             try:
                 exact_id, requested_version = resolve(query)
             except ValueError:

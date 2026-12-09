@@ -11,6 +11,9 @@ import pymysql
 import sqlite3
 from typing import Any, Callable
 
+from . import arxiv, cnki
+from .query import article_number, ieee_doi_fallback_target, normalize_doi, strip_identifier_wrappers
+
 VALID_SOURCES = ('ieee', 'arxiv', 'cnki')
 VALID_FIELDS = ('all', 'title', 'authors', 'abstract', 'keywords', 'body', 'categories', 'advisor', 'institution', 'major', 'clc')
 IEEE_FIELDS = {'all', 'title', 'authors', 'abstract', 'keywords', 'body'}
@@ -258,6 +261,111 @@ def _fetch_cnki_window(catalog, params, query, field, sort, view, top_k, terms, 
     return _fetch_ieee_window(search, {}, cursor, skip, need, totals_mode)
 
 
+def _identifier_targets(query, field):
+    cleaned = strip_identifier_wrappers(query)
+    if not cleaned or (field == 'authors' and cleaned.isdigit()):
+        return None, None, {}
+    doi = normalize_doi(query)
+    number = article_number(query, allow_bare=field != 'authors')
+    targets = {}
+    try:
+        identifier, version = arxiv.resolve(query)
+        targets['arxiv'] = identifier + (f'v{version}' if version else '')
+    except ValueError:
+        pass
+    try:
+        identifier, filename = cnki.resolve(query)
+        targets['cnki'] = identifier or filename.lower()
+    except ValueError:
+        pass
+    if doi:
+        return 'doi', doi, targets
+    if number:
+        return 'number', number, targets
+    if 'arxiv' in targets:
+        return 'arxiv_id', targets['arxiv'], targets
+    if 'cnki' in targets:
+        return 'cnki_id', targets['cnki'], targets
+    return None, None, targets
+
+
+def _verified_ieee_items(result, kind, normalized):
+    explanation = result.get('query') or {}
+    items = result.get('items') or []
+    if kind == 'number' and explanation.get('number') == normalized:
+        return [item for item in items if str(item.get('number')) == normalized]
+    if kind != 'doi' or explanation.get('doi') != normalized:
+        return []
+    if explanation.get('match_reason') == 'ieee_doi_number_fallback':
+        target = ieee_doi_fallback_target(normalized)
+        if not target or explanation.get('fallback_number') != target[0]:
+            return []
+        number, year = target
+        return [item for item in items if str(item.get('number')) == number and item.get('doi') == ''
+                and (year is None or abs(_item_year(item) - year) <= 1)]
+    return [item for item in items if normalize_doi(item.get('doi')) == normalized]
+
+
+def _identifier_fallback(params, query, field, terms, selected, include_dates, ieee_search, arxiv_catalog, cnki_catalog):
+    kind, normalized, targets = _identifier_targets(query, field)
+    if not kind:
+        return [], {}, None, None
+    filters = [key for key in ('year_from', 'year_to', *IEEE_FILTER_KEYS, 'category', *CNKI_FILTER_KEYS)
+               if str(params.get(key) or '').strip()]
+    options = {'field': 'all', 'sort': 'relevance', 'terms': terms or 'expand'}
+    matches = {}
+    items = []
+    explanation = None
+    match_reason = None
+    for source, catalog in (('ieee', None), ('arxiv', arxiv_catalog), ('cnki', cnki_catalog)):
+        if source in selected and field == 'all' and not filters:
+            continue
+        try:
+            if source == 'ieee':
+                if kind not in ('doi', 'number') or (kind == 'doi' and targets and source not in selected):
+                    continue
+                result = ieee_search({'q': query, **options, 'view': 'all', 'limit': '5', 'totals': 'include'})
+                found = _verified_ieee_items(result, kind, normalized)
+            else:
+                if catalog is None or source not in targets:
+                    continue
+                result = catalog.search(query, limit=5, view='', totals='', **options)
+                found = result.get('items') or []
+                if source == 'arxiv' and found and include_dates and hasattr(catalog, 'with_submission_dates'):
+                    found = catalog.with_submission_dates(found)
+        except (sqlite3.Error, OSError, RuntimeError, pymysql.MySQLError):
+            # The regular search retains its source status if this optional probe fails.
+            continue
+        if not found:
+            continue
+        matches[source] = len(found)
+        items.extend({**item, 'source': source} for item in found)
+        explanation = explanation or result.get('query')
+        if source == 'ieee' and (result.get('query') or {}).get('match_reason') == 'ieee_doi_number_fallback':
+            match_reason = 'ieee_doi_number_fallback'
+    if not items:
+        return [], {}, None, None
+
+    unselected = [source for source in matches if source not in selected]
+    fields = {'ieee': IEEE_FIELDS, 'arxiv': ARXIV_FIELDS, 'cnki': CNKI_FIELDS}
+    bypassed_field = field if field != 'all' and any(
+        source in selected or field not in fields[source] for source in matches) else None
+    reasons = [reason for reason, applies in (
+        ('source_unselected', unselected), ('field_bypassed', bypassed_field), ('filters_bypassed', filters),
+        ('ieee_doi_number_fallback', match_reason),
+    ) if applies]
+    return items, matches, explanation, {
+        'kind': kind,
+        'normalized': normalized,
+        'reasons': reasons,
+        'bypassed_filters': filters,
+        'bypassed_field': bypassed_field,
+        'matched_sources': list(matches),
+        'unselected_sources': unselected,
+        'match_reason': match_reason,
+    }
+
+
 def unified_search(
     params: dict[str, Any],
     *,
@@ -499,9 +607,6 @@ def unified_search(
         if cnki_window is not None:
             sources_info['cnki'].update({'status': 'ok', 'total': cnki_window['total'], 'total_exact': bool(cnki_window['total_exact'])})
 
-    if attempted > 0 and len(errors) == attempted:
-        raise UnifiedSearchUnavailable('all_sources_unavailable')
-
     windows = {'ieee': ieee_window, 'arxiv': arxiv_window, 'cnki': cnki_window}
     entries = {name: (window or {}).get('entries', []) for name, window in windows.items()}
     positions = dict.fromkeys(windows, 0)
@@ -566,6 +671,23 @@ def unified_search(
         total_exact = all(info['total_exact'] for info in sources_info.values() if info['status'] == 'ok')
 
     explanation = (ieee_window or {}).get('query') or (arxiv_window or {}).get('query') or (cnki_window or {}).get('query')
+    identifier_fallback = None
+    no_matches = (not partial and combined_total == 0) if totals_mode == 'only' else not merged_items
+    if not raw_cursor and no_matches:
+        fallback_items, matches, fallback_query, identifier_fallback = _identifier_fallback(
+            params, query, field, terms, selected, include_dates, ieee_search, arxiv_catalog, cnki_catalog)
+        if identifier_fallback:
+            merged_items = [] if totals_mode == 'only' else fallback_items
+            combined_total, total_exact, next_cursor = len(fallback_items), True, None
+            explanation = fallback_query or explanation
+            for source, total in matches.items():
+                sources_info[source].update(status='ok', total=total, total_exact=True)
+                sources_info[source].pop('error', None)
+                errors.pop(source, None)
+            partial = bool(errors)
+    if not identifier_fallback and attempted > 0 and len(errors) == attempted:
+        raise UnifiedSearchUnavailable('all_sources_unavailable')
+
     fulltext = (ieee_window or {}).get('fulltext')
     cnki_ft = (cnki_window or {}).get('fulltext')
     if field == 'body' and cnki_ft is not None:
@@ -590,4 +712,5 @@ def unified_search(
         'source_notes': source_notes,
         **({'query': explanation} if explanation else {}),
         **({'fulltext': fulltext} if fulltext is not None else {}),
+        **({'identifier_fallback': identifier_fallback} if identifier_fallback else {}),
     }

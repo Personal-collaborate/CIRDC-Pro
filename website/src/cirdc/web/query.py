@@ -7,8 +7,13 @@ import unicodedata
 from urllib.parse import unquote
 
 TOKEN = re.compile(r'[^\W_]+', re.UNICODE)
-DOI = re.compile(r'^(?:doi\s*[:：]?\s*|(?:https?://)?(?:dx\.)?doi\.org/)?(10\.\d{4,9}/\S+)$', re.I)
-XPLORE = re.compile(r'^(?:https?://)?ieeexplore\.ieee\.org/(?:abstract/)?document/(\d{1,64})/?(?:[?#].*)?$', re.I)
+DOI = re.compile(r'(?:doi(?:\s*:\s*|\s+)|(?:https?://)?(?:dx\.)?doi\.org/)?(10\.[0-9]{4,9}/\S+)', re.I)
+XPLORE = re.compile(r'(?:https?://)?(?:www\.)?ieeexplore\.ieee\.org/(?:abstract/)?document/([0-9]{1,64})/?(?:[?#].*)?', re.I)
+ARXIV_IDENTIFIER = re.compile(r'([0-9]{4}\.[0-9]{4,5}|[a-z][a-z.-]+/[0-9]{7})(?:v([1-9][0-9]*))?')
+IDENTIFIER_QUOTES = {'"': '"', "'": "'", '“': '”', '‘': '’'}
+# NFKC converts full-width parentheses to ASCII.
+IDENTIFIER_BRACKETS = {'(': ')', '[': ']', '<': '>', '【': '】', '《': '》', '「': '」', '『': '』'}
+SENTENCE_PUNCTUATION = '.,;。，；'
 QUOTED = re.compile(r'"([^"]+)"|“([^”]+)”')
 
 # Each concept lists unambiguous equivalent spellings. "abbreviations" expand to the
@@ -111,23 +116,88 @@ VARIANTS = _compile()
 LONGEST = max(len(key) for key in VARIANTS)
 
 
+def _outer_brackets_balanced(value):
+    expected = []
+    for position, char in enumerate(value):
+        if char in IDENTIFIER_BRACKETS:
+            expected.append(IDENTIFIER_BRACKETS[char])
+        elif char in IDENTIFIER_BRACKETS.values():
+            if not expected or char != expected.pop():
+                return False
+            if not expected:
+                return position == len(value) - 1
+    return False
+
+
+def strip_identifier_wrappers(text):
+    value = normalize(text).strip()
+    while value:
+        value = value.rstrip(SENTENCE_PUNCTUATION).rstrip()
+        if len(value) < 2:
+            break
+        first, last = value[0], value[-1]
+        if IDENTIFIER_QUOTES.get(first) == last or (
+                IDENTIFIER_BRACKETS.get(first) == last and _outer_brackets_balanced(value)):
+            value = value[1:-1].strip()
+        else:
+            break
+    return value
+
+
 def normalize_doi(text):
-    value = unquote(normalize(text).strip())
-    match = DOI.match(value)
+    value = strip_identifier_wrappers(unquote(strip_identifier_wrappers(text)))
+    match = DOI.fullmatch(value)
+    if not match or any(unicodedata.category(char) in ('Cc', 'Cf') for char in value):
+        return None
+    doi = match.group(1)
+    depths = {')': 0, ']': 0}
+    unmatched = set()
+    for i, char in enumerate(doi):
+        if char in '([':
+            depths[IDENTIFIER_BRACKETS[char]] += 1
+        elif char in depths:
+            if depths[char]:
+                depths[char] -= 1
+            else:
+                unmatched.add(i)
+    end = len(doi)
+    while end and (doi[end - 1] in SENTENCE_PUNCTUATION or end - 1 in unmatched):
+        end -= 1
+    doi = doi[:end]
+    return doi.lower() if doi.partition('/')[2] else None
+
+
+def xplore_article_number(text):
+    match = XPLORE.fullmatch(strip_identifier_wrappers(text))
+    return match.group(1) if match else None
+
+
+def article_number(text, *, allow_bare=True):
+    value = strip_identifier_wrappers(text)
+    if allow_bare and re.fullmatch(r'[0-9]{1,64}', value):
+        return value
+    match = XPLORE.fullmatch(value)
+    return match.group(1) if match else None
+
+
+def ieee_doi_fallback_target(doi):
+    if not doi.startswith('10.1109/'):
+        return None
+    match = re.search(r'[./]([0-9]{4,12})\Z', doi)
     if not match:
         return None
-    doi = match.group(1).rstrip('.,;:"\'')
-    while doi.endswith(')') and doi.count(')') > doi.count('('):
-        doi = doi[:-1]
-    return doi.lower()
+    year = re.search(r'[./]((?:19|20)[0-9]{2})\Z', doi[:match.start()])
+    return match[1], int(year[1]) if year else None
 
 
-def article_number(text):
-    value = normalize(text).strip()
-    if value.isdigit():
-        return value
-    match = XPLORE.match(value)
-    return match.group(1) if match else None
+def arxiv_doi_identifier(text):
+    doi = normalize_doi(text)
+    prefix = '10.48550/arxiv.'
+    if doi and doi.startswith(prefix):
+        match = ARXIV_IDENTIFIER.fullmatch(doi[len(prefix):])
+        if match:
+            return match[1], int(match[2]) if match[2] else None
+    return None
 
 
 def parse(query, terms='expand'):

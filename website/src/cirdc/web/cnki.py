@@ -18,6 +18,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from .cnki_taxonomy import VALID_IC_TRACKS, VALID_INST_TIERS, classify_ic_tracks, classify_institution, normalize_institution_key
+from .query import normalize_doi, strip_identifier_wrappers
 
 CNKI_HOSTS = {
     "kns.cnki.net",
@@ -240,9 +241,14 @@ def _describe(groups):
     return out
 
 
-def resolve(value):
-    text = _normalize(value).strip()
+def resolve(value, *, allow_bare=True):
+    text = strip_identifier_wrappers(value)
     if not text:
+        raise ValueError("invalid_identifier")
+    if doi := normalize_doi(text):
+        filename = doi.partition("/")[2]
+        if filename.startswith("d.cnki.") and FILENAME_RE.fullmatch(filename):
+            return None, filename
         raise ValueError("invalid_identifier")
     if "://" in text:
         parsed = urlsplit(text)
@@ -264,9 +270,6 @@ def resolve(value):
             raise ValueError("invalid_identifier")
         prefix = db_code if db_code in ("CDFD", "CMFD", "CDMD") else "CDMD"
         return f"{prefix}:{filename}", filename
-    doi_direct = re.fullmatch(r"(?:doi\s*[:：]?\s*)?10\.\d{4,9}/(d\.cnki\.[A-Za-z0-9._-]+)", text, re.IGNORECASE)
-    if doi_direct and FILENAME_RE.fullmatch(doi_direct.group(1)):
-        return None, doi_direct.group(1).lower()
     if CNKI_ID_RE.fullmatch(text):
         prefix, _, rest = text.partition(":")
         return prefix.upper() + ":" + rest, rest if prefix.upper() != "CNKI" else None
@@ -275,7 +278,7 @@ def resolve(value):
         if not FILENAME_RE.fullmatch(rest):
             raise ValueError("invalid_identifier")
         return prefix.upper() + ":" + rest, rest if prefix.upper() != "CNKI" else None
-    if FILENAME_RE.fullmatch(text) and ("." in text or re.search(r"\d{6,}", text)):
+    if allow_bare and FILENAME_RE.fullmatch(text) and ("." in text or re.search(r"\d{6,}", text)):
         return None, text
     raise ValueError("invalid_identifier")
 
@@ -783,16 +786,16 @@ class Catalog:
             "low": low, "high": high, "has_fulltext": has_fulltext, "cnki_flag": flag_keys,
             "fund_filter": fund_filter, "special_topic": special_topic, **taxonomy,
         }
-        if field == "body":
+        exact_id = exact_filename = None
+        if query.strip():
+            try:
+                exact_id, exact_filename = resolve(query, allow_bare=field == "all")
+            except ValueError:
+                pass
+        if field == "body" and not (exact_id or exact_filename):
             from .cnki_fulltext import search_body
             return search_body(self, query, limit=limit, offset=offset, signature=signature, sort=sort, view=view,
                                top=top, terms=term_mode, totals=totals, **filters)
-        exact_id = exact_filename = None
-        if field == "all" and query.strip():
-            try:
-                exact_id, exact_filename = resolve(query)
-            except ValueError:
-                pass
         groups = _parse_query(query, terms=term_mode) if query.strip() and not (exact_id or exact_filename) else []
         if query.strip() and not (exact_id or exact_filename) and not groups:
             raise ValueError("invalid_query")

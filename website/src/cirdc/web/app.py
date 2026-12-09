@@ -208,8 +208,9 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
             return response({'error': 'invalid_query', 'message': '正文检索最多 600 个字符。' if field == 'body' else '搜索词最多 200 个字符。'}, 422)
         if field == 'body':
             return body_search(dict(request.query_params))
-        number = article_number(query)
-        if number and field != 'authors' and not request.query_params.get('author_id'):
+        number = article_number(query, allow_bare=field != 'authors')
+        if (number and not (request.query_params.get('author_id') or request.query_params.get('author_unidentified'))
+                and request.query_params.get('author_source', '') in ('', 'ieee')):
             with closing(Store(config)) as store:
                 rows = store.execute('SELECT * FROM papers WHERE number=%s', (number,))
             if rows:

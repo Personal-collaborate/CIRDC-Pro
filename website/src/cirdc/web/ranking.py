@@ -1,7 +1,7 @@
 """Paper-level Top-K ranking for metadata fields, with explicit match reasons."""
 import time
 from contextlib import closing
-from .index import filter_clauses, interpret, metadata, public_query, validate_year_range
+from .index import filter_clauses, ieee_doi_number_match, interpret, metadata, public_query, validate_year_range
 from .query import excerpt, fts_expression, locate, phrase_expression, tokens
 from .settings import connect
 from .venues import parse_venue_any
@@ -59,7 +59,9 @@ def top(params):
         db.set_progress_handler(lambda: int(time.monotonic() - started > 4), 10000)
         venue_any = parse_venue_any(params.get('venue_any'))
         understood = interpret(params, field)
-        clauses, args, author_filtered, filtered = filter_clauses(db, params, years, venue_any)
+        identifier = 'number' if 'number' in understood else 'doi' if 'doi' in understood else None
+        clauses, args, author_filtered, filtered = filter_clauses(
+            db, params, years, venue_any, exact_identifier=identifier is not None)
         where = (' AND ' + ' AND '.join(clauses)) if clauses else ''
         groups = understood.get('groups') or []
         query_words = tokens(query) if groups else []
@@ -71,9 +73,10 @@ def top(params):
                     candidates[row['id']] = dict(row)
                     order.append(row['id'])
 
-        if understood.get('number') or understood.get('doi'):
-            key = 'number' if understood.get('number') else 'doi'
-            collect('SELECT ' + COLUMNS + ' FROM docs d WHERE d.' + key + '=?' + where + ' LIMIT 1', (understood[key], *args))
+        if identifier:
+            fallback = None if params.get('cursor') else ieee_doi_number_match(db, understood, clauses, args)
+            clause, values = fallback or ('d.' + identifier + '=?', [understood[identifier]])
+            collect('SELECT ' + COLUMNS + ' FROM docs d WHERE ' + clause + where + ' LIMIT 1', (*values, *args))
             total = len(candidates)
         elif groups:
             expression = fts_expression(groups, None if field == 'all' else field)
@@ -99,8 +102,8 @@ def top(params):
         for position, identifier in enumerate(order):
             row = candidates[identifier]
             reasons, flags, matched = explain(row, groups, query_words) if groups else ([], {'exact_title': False, 'title_phrase': False, 'author_name': False}, {})
-            if understood.get('number') or understood.get('doi'):
-                flags['exact_identifier'] = 'number' if understood.get('number') else 'doi'
+            if identifier:
+                flags['exact_identifier'] = 'number' if understood.get('fallback_number') else identifier
             value = score(groups, reasons, flags, position) if groups else -position
             snippet_field = next((name for name in ('abstract', 'keywords') if matched.get(name)), None)
             item = {key: row[key] for key in ('number', 'doi', 'title', 'authors', 'publication', 'year', 'kind', 'venue',
@@ -111,7 +114,7 @@ def top(params):
         ranked.sort(key=lambda item: -item['rank'])
         for index, item in enumerate(ranked[:k], 1):
             item['position'] = index
-        return {'items': ranked[:k], 'total': total, 'view': 'top', 'k': k, 'candidates': len(order),
+        return {'items': [] if params.get('totals') == 'only' else ranked[:k], 'total': total, 'view': 'top', 'k': k, 'candidates': len(order),
                 'index': meta, 'query': public_query(understood), 'next_cursor': None,
                 'partial': meta.get('phase') != 'ready' or bool(meta.get('error')) or
                            (author_filtered and meta.get('authors_phase') != 'ready')}

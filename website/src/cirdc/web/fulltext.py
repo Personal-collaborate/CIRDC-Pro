@@ -14,7 +14,7 @@ from lxml import html as markup
 
 from .settings import (WRITER_BUSY_TIMEOUT, cleanup, connect, database_error, managed,
                        retry_database, sqlite_transaction, state_dir, transient_database_error)
-from .query import describe, excerpt, fts_expression, locate, parse, phrase_expression, spans, tokens
+from .query import describe, excerpt, fts_expression, locate, normalize_doi, parse, phrase_expression, spans, tokens, xplore_article_number
 
 BLOCKS = frozenset('p li blockquote figcaption caption dt dd pre tr h1 h2 h3 h4 h5 h6'.split())
 LOOSE = frozenset('div section article figure'.split())
@@ -501,6 +501,13 @@ def search_body(params):
     if order not in ('relevance', 'year'):
         raise ValueError('Invalid sort order')
     coverage = status()
+    if xplore_article_number(query) or normalize_doi(query):
+        if view == 'top':
+            from .ranking import top as metadata_search
+        else:
+            from .index import search as metadata_search
+        result = metadata_search({**params, 'field': 'all'})
+        return {**result, 'fulltext': coverage, 'view': view, 'total_exact': True}
     empty = {'items': [], 'total': 0, 'next_cursor': None, 'view': view, 'fulltext': coverage, 'partial': False}
     if not query or not coverage['enabled']:
         return {**empty, 'query': {'terms': terms}}

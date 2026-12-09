@@ -15,7 +15,7 @@ from html import unescape
 from .settings import (WRITER_BUSY_TIMEOUT, cleanup, connect, managed, mysql_transaction,
                        retry_database, sqlite_busy, sqlite_transaction, state_dir, transient_database_error)
 from .venues import parse_venue_any, add_filter as add_venue_filter
-from .query import article_number, describe, fts_expression, normalize_doi, parse
+from .query import article_number, describe, fts_expression, ieee_doi_fallback_target, normalize_doi, parse
 
 
 FTS_COLUMNS = 'title,authors,keywords,abstract'
@@ -298,11 +298,11 @@ def _run_index(config, db, max_rows, once):
         raise
 
 
-def filter_clauses(db, params, years, venue_any):
+def filter_clauses(db, params, years, venue_any, *, exact_identifier=False):
     """Metadata filters shared by every search view; `d` is the docs table."""
     clauses, args = [], []
     from .authors import add_filter
-    author_filtered = add_filter(db, params, clauses, args)
+    author_filtered = add_filter(db, params, clauses, args, exact_identifier=exact_identifier)
     if params.get('venue'):
         clauses.append('d.venue IN (SELECT member FROM venue_members WHERE series=? UNION SELECT ?)')
         args.extend([str(params['venue']), str(params['venue'])])
@@ -327,18 +327,40 @@ def interpret(params, field):
     terms = params.get('terms') or 'expand'
     if terms not in ('expand', 'exact'):
         raise ValueError('Invalid term mode')
-    if not query or field == 'authors':
+    if not query:
         return {'terms': terms}
-    number = article_number(query)
+    number = article_number(query, allow_bare=field != 'authors')
     if number:
         return {'terms': terms, 'number': number}
     doi = normalize_doi(query)
     if doi:
         return {'terms': terms, 'doi': doi}
+    if field == 'authors':
+        return {'terms': terms}
     groups = parse(query, terms)
     if not groups:
         raise ValueError('Enter a searchable word')
     return {'terms': terms, 'groups': groups}
+
+
+def ieee_doi_number_match(db, understood, filters, filter_args):
+    doi = understood.get('doi')
+    target = ieee_doi_fallback_target(doi) if doi else None
+    if target is None:
+        return None
+    number, year = target
+    clause = "d.number=? AND d.doi=''"
+    values = [number]
+    if year is not None:
+        clause += ' AND d.year BETWEEN ? AND ?'
+        values.extend((year - 1, year + 1))
+    where = ''.join(' AND ' + condition for condition in filters)
+    if not db.execute('SELECT 1 FROM docs d WHERE ' + clause + where, (*values, *filter_args)).fetchone():
+        return None
+    if db.execute('SELECT 1 FROM docs d WHERE d.doi=?' + where + ' LIMIT 1', (doi, *filter_args)).fetchone():
+        return None
+    understood.update(match_reason='ieee_doi_number_fallback', fallback_number=number)
+    return clause, values
 
 
 def small_match_set(db, groups, field, filters, filter_args, expression):
@@ -396,12 +418,17 @@ def _search_uncached(params):
             clauses.append('d.doi=?'); args.append(understood['doi'])
         elif use_fts:
             clauses.append('search MATCH ?'); args.append(fts_expression(understood['groups'], None if field == 'all' else field))
-        extra, extra_args, author_filtered, filtered = filter_clauses(db, params, years, venue_any)
+        extra, extra_args, author_filtered, filtered = filter_clauses(
+            db, params, years, venue_any, exact_identifier=bool(understood.get('number') or understood.get('doi')))
+        if not params.get('cursor'):
+            fallback = ieee_doi_number_match(db, understood, extra, extra_args)
+            if fallback:
+                clauses, args = [fallback[0]], fallback[1]
         clauses += extra; args += extra_args
         ranked = use_fts and order == 'relevance'
         count_clauses, count_args = list(clauses), tuple(args)
         fingerprint = hashlib.sha256(json.dumps({k: str(v) for k, v in sorted(params.items()) if k not in ('cursor', 'totals')}, sort_keys=True).encode()).hexdigest()[:16]
-        if params.get('cursor'):
+        if params.get('cursor') and totals != 'only':
             try:
                 cursor = json.loads(base64.urlsafe_b64decode(str(params['cursor']) + '==='))
                 if cursor['query'] != fingerprint:
@@ -483,7 +510,7 @@ def _search_uncached(params):
 
 def public_query(understood):
     value = {'terms': understood.get('terms', 'expand')}
-    for key in ('number', 'doi'):
+    for key in ('number', 'doi', 'match_reason', 'fallback_number'):
         if understood.get(key):
             value[key] = understood[key]
     if understood.get('groups'):
@@ -531,6 +558,10 @@ def search(params):
     if params.get('totals', 'include') not in ('include', 'defer', 'only'):
         raise ValueError('Invalid totals mode')
     if params.get('totals') == 'only':
+        doi = normalize_doi(params.get('q')) if params.get('cursor') else None
+        if doi and ieee_doi_fallback_target(doi):
+            # This indexed count keeps the cursor to suppress the first-page DOI fallback.
+            return _search_uncached({k: v for k, v in params.items() if k not in ('limit', 'sort')})
         # A count depends on the match set, not the page size, cursor or ordering.
         params = {k: v for k, v in params.items() if k not in ('limit', 'cursor', 'sort')}
     generation = _generation()
