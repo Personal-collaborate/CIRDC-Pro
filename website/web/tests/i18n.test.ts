@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {test,beforeEach} from 'node:test';
 import fs from 'node:fs';
 import ts from 'typescript';
+import {identifierFallbackMessages,type IdentifierFallback} from '../src/unifiedSearch.ts';
 const memory=new Map<string,string>();
 const events=new Map<string,(event:any)=>void>();
 const storage={getItem:(key:string)=>memory.get(key)||null,setItem:(key:string,value:string)=>{memory.set(key,value)}};
@@ -43,6 +44,30 @@ test('storage events update open tabs and disabled browser storage still permits
 });
 test('source content and technical identifiers are preserved',()=>{
  for(const lang of ['en','zh'] as const){setLanguage(lang);assert.equal(t('RF & AI / 5G+'),'RF & AI / 5G+');assert.equal(t('37089502274'),'37089502274');assert.equal(localizedText(undefined,'Unknown provider label'),'Unknown provider label');}
+});
+test('exact-identifier lookup and each fallback explanation are bilingual',()=>{
+ const fallback:IdentifierFallback={kind:'doi',normalized:'10.1109/EXAMPLE.12345',
+  reasons:['source_unselected','field_bypassed','filters_bypassed','ieee_doi_number_fallback'],
+  bypassed_filters:['year_from'],bypassed_field:'body',matched_sources:['ieee'],unselected_sources:['ieee']};
+ const reasons=()=>identifierFallbackMessages(fallback,t,()=> 'IEEE',()=>t('正文'));
+ assert.deepEqual(reasons(),[
+  '已直达未勾选来源 IEEE 的论文。',
+  '本次检索已临时忽略筛选条件，左侧配置已保留。',
+  '已忽略字段限制（正文），按精确标识查找。',
+  '该 IEEE 论文库内 DOI 暂缺，已按文章号兜底匹配。',
+ ]);
+ assert.equal(t('{kind} 直达',{kind:'DOI'}),'DOI 直达');
+ setLanguage('en');
+ assert.deepEqual(reasons(),[
+  'Found matches in unselected sources (IEEE).',
+  'Bypassed the filters for this search. Your sidebar settings are preserved.',
+  'Bypassed the field restriction (Full text) to match the exact identifier.',
+  'The DOI for this IEEE paper is missing from the index. Matched by article number.',
+ ]);
+ assert.deepEqual(['DOI','论文编号','arXiv 编号','知网编号'].map(key=>t('{kind} 直达',{kind:t(key)})),
+  ['DOI match','Paper number match','arXiv ID match','CNKI ID match']);
+ assert.equal(t('清除筛选条件'),'Clear filters');
+ assert.equal(t('库内 DOI 暂缺，已按文章号兜底匹配。'),'The DOI is missing from the index. Matched by article number.');
 });
 test('citations keep the approved Chinese paper wording and the English Citations title',()=>{
  assert.equal(t('被引论文'),'被引论文');assert.equal(t('更新被引论文'),'更新被引论文');

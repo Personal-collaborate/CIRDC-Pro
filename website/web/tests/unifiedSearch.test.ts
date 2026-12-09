@@ -1,6 +1,62 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {blankFilters,effectiveSort,fieldOnlySource,fieldsFor,filtersFromSearch,paperKey,parsePaperKey,requestParams,searchHref,selectedSources,toggleSource,unavailableSources} from '../src/unifiedSearch.ts';
+import {blankFilters,clearIdentifierFallbackFilters,effectiveSort,fieldOnlySource,fieldsFor,filtersFromSearch,identifierFallbackMessages,paperKey,parseIdentifierFallback,parsePaperKey,requestParams,searchHref,selectedSources,toggleSource,unavailableSources,type IdentifierFallback} from '../src/unifiedSearch.ts';
+
+const exactDoi={
+ kind:'doi',
+ normalized:'10.1109/EXAMPLE.12345',
+ reasons:['source_unselected','field_bypassed','filters_bypassed','ieee_doi_number_fallback'],
+ bypassed_filters:['year_from','category'],
+ bypassed_field:'categories',
+ matched_sources:['ieee'],
+ unselected_sources:['ieee'],
+ match_reason:null,
+} satisfies IdentifierFallback;
+
+test('optional exact-identifier metadata can be read from the API or a saved search',()=>{
+ assert.equal(parseIdentifierFallback(undefined),undefined);
+ const payload=JSON.parse(JSON.stringify({identifier_fallback:exactDoi}));
+ assert.deepEqual(parseIdentifierFallback(payload.identifier_fallback),exactDoi);
+ const {match_reason,...withoutMatchReason}=exactDoi;
+ assert.deepEqual(parseIdentifierFallback(withoutMatchReason),withoutMatchReason);
+ for(const invalid of [null,{...exactDoi,kind:'url'},{...exactDoi,normalized:12},
+  {...exactDoi,matched_sources:['unknown']},{...exactDoi,bypassed_filters:'year_from'}]){
+  assert.throws(()=>parseIdentifierFallback(invalid),/invalid_identifier_fallback/);
+ }
+});
+
+test('each fallback reason contributes a short message with its source or field label',()=>{
+ const translate=(key:string,values:Record<string,string>={})=>key.replace(/\{(\w+)\}/g,(_,name)=>values[name]);
+ const summary=(fallback:IdentifierFallback)=>identifierFallbackMessages(fallback,translate,()=> 'IEEE',()=> '学科分类');
+ assert.deepEqual(summary(exactDoi),[
+  '已直达未勾选来源 IEEE 的论文。',
+  '本次检索已临时忽略筛选条件，左侧配置已保留。',
+  '已忽略字段限制（学科分类），按精确标识查找。',
+  '该 IEEE 论文库内 DOI 暂缺，已按文章号兜底匹配。',
+ ]);
+ const scoped:IdentifierFallback={...exactDoi,reasons:[],unselected_sources:[],bypassed_filters:[],bypassed_field:null};
+ assert.deepEqual(summary(scoped),[]);
+ assert.deepEqual(summary({...scoped,match_reason:'ieee_doi_number_fallback'}),[
+  '该 IEEE 论文库内 DOI 暂缺，已按文章号兜底匹配。',
+ ]);
+});
+
+test('clearing exact-lookup conflicts keeps the input and merges the matched sources',()=>{
+ const f={...blankFilters('25'),sources:'arxiv',field:'categories',q:'https://doi.org/10.1109/EXAMPLE.12345',
+  year_from:'2024',kind:'Journals',venue_tags:'jssc',category:'eess.SP',advisor:'王老师',
+  sort:'year',view:'top',k:'20',terms:'exact'};
+ const snapshot={...f};
+ const cleared=clearIdentifierFallbackFilters(f,exactDoi);
+ assert.deepEqual(cleared,{...blankFilters('25'),q:f.q,sources:'ieee,arxiv',sort:'year',view:'top',k:'20',terms:'exact'});
+ assert.deepEqual(f,snapshot);
+ const params=requestParams(cleared,()=>[]);
+ assert.equal(params.get('q'),f.q);
+ assert.equal(params.get('field'),'all');
+ assert.equal(params.has('year_from'),false);
+ assert.equal(params.has('category'),false);
+ assert.equal(clearIdentifierFallbackFilters(f,{...exactDoi,unselected_sources:[]}).sources,'arxiv');
+ assert.equal(clearIdentifierFallbackFilters({...f,sources:'cnki',sort:'cited'},exactDoi).sort,'');
+});
 
 test('both sources are checked by default and one always stays checked',()=>{
  assert.deepEqual(selectedSources(''),['ieee','arxiv']);

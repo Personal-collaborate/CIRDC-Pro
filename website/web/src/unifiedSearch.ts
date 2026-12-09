@@ -3,6 +3,56 @@ import type {SearchOptions} from './searchOptions';
 export type Source='ieee'|'arxiv'|'cnki';
 export const allSources:Source[]=['ieee','arxiv','cnki'];
 export function configuredSources():Source[]{return typeof document!=='undefined'&&document.querySelector('meta[name="cirdc-cnki"][content="enabled"]')?[...allSources]:['ieee','arxiv'];}
+const identifierKinds=['doi','number','arxiv_id','cnki_id'] as const;
+const identifierReasons=['source_unselected','field_bypassed','filters_bypassed','ieee_doi_number_fallback'] as const;
+export type IdentifierFallback={
+ kind:typeof identifierKinds[number];
+ normalized:string;
+ reasons:Array<typeof identifierReasons[number]>;
+ bypassed_filters:string[];
+ bypassed_field:string|null;
+ matched_sources:Source[];
+ unselected_sources:Source[];
+ match_reason?:'ieee_doi_number_fallback'|null;
+};
+
+export function parseIdentifierFallback(value:unknown):IdentifierFallback|undefined{
+ if(value===undefined)return undefined;
+ if(!value||typeof value!=='object')throw Error('invalid_identifier_fallback');
+ const fallback=value as Partial<IdentifierFallback>;
+ if(!fallback.kind||!identifierKinds.includes(fallback.kind)
+  ||typeof fallback.normalized!=='string'||!fallback.normalized
+  ||!Array.isArray(fallback.reasons)||!fallback.reasons.every(reason=>identifierReasons.includes(reason))
+  ||!Array.isArray(fallback.bypassed_filters)||!fallback.bypassed_filters.every(key=>typeof key==='string')
+  ||(fallback.bypassed_field!==null&&typeof fallback.bypassed_field!=='string')
+  ||!Array.isArray(fallback.matched_sources)||!fallback.matched_sources.every(source=>allSources.includes(source))
+  ||!Array.isArray(fallback.unselected_sources)||!fallback.unselected_sources.every(source=>allSources.includes(source))
+  ||(fallback.match_reason!=null&&fallback.match_reason!=='ieee_doi_number_fallback')){
+  throw Error('invalid_identifier_fallback');
+ }
+ return fallback as IdentifierFallback;
+}
+
+export function identifierFallbackMessages(
+ fallback:IdentifierFallback,
+ t:(key:string,values?:Record<string,string>)=>string,
+ sourceLabel:(source:Source)=>string,
+ fieldLabel:(field:string)=>string,
+){
+ const messages:string[]=[];
+ if(fallback.unselected_sources.length){
+  messages.push(t('已直达未勾选来源 {sources} 的论文。',{sources:fallback.unselected_sources.map(sourceLabel).join(' / ')}));
+ }
+ if(fallback.bypassed_filters.length)messages.push(t('本次检索已临时忽略筛选条件，左侧配置已保留。'));
+ if(fallback.bypassed_field){
+  messages.push(t('已忽略字段限制（{field}），按精确标识查找。',{field:fieldLabel(fallback.bypassed_field)}));
+ }
+ if(fallback.match_reason==='ieee_doi_number_fallback'||fallback.reasons.includes('ieee_doi_number_fallback')){
+  messages.push(t('该 IEEE 论文库内 DOI 暂缺，已按文章号兜底匹配。'));
+ }
+ return messages;
+}
+
 /** Every key of the home page query. IEEE and arXiv filters stay in state while their source is unchecked. */
 export type UnifiedFilters=SearchOptions&CnkiTaxonomyFilters&{sources:string;limit:string;year_from:string;year_to:string;
  venue_tags:string;kind:string;venue:string;abstract_state:string;keywords_state:string;author_source:string;author_id:string;author_unidentified:string;
@@ -28,6 +78,14 @@ export function toggleSource(value:string,source:Source,checked:boolean){
  const current=new Set(selectedSources(value));
  if(checked)current.add(source);else if(current.size>1)current.delete(source);
  return allSources.filter(item=>current.has(item)).join(',');
+}
+
+export function clearIdentifierFallbackFilters(f:UnifiedFilters,fallback:IdentifierFallback):UnifiedFilters{
+ const sources=fallback.unselected_sources.length
+  ?fallback.matched_sources.reduce((selected,source)=>toggleSource(selected,source,true),f.sources)
+  :f.sources;
+ const sort=sources!=='cnki'&&(f.sort==='cited'||f.sort==='downloads')?'':f.sort;
+ return {...blankFilters(f.limit),sources,q:f.q,sort,view:f.view,k:f.k,terms:f.terms};
 }
 /** Search fields offered for the checked sources. */
 export function fieldsFor(sources:Source[]){

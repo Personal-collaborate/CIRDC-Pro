@@ -4,6 +4,7 @@ import {api} from './api';
 import {fmt} from './format';
 import Icon from './Icon';
 import type {FulltextStatus,Highlighted as HighlightedValue,MatchReason,Paper,Passage,QueryInfo} from './types';
+import {identifierFallbackMessages,type IdentifierFallback,type Source} from './unifiedSearch';
 
 const fieldNames:Record<string,string>={title:'标题',authors:'作者',keywords:'关键词',abstract:'摘要',body:'正文'};
 const matchNames:Record<string,string>={exact:'原句',approximate:'近似',terms:'词项',phrase:'短语'};
@@ -23,19 +24,42 @@ export function passageHref(number:string,passage:Pick<Passage,'ordinal'|'versio
  return '/papers/'+number+'?'+new URLSearchParams({passage:String(passage.ordinal),...(passage.version?{v:passage.version}:{}),q:query,...(terms==='exact'?{terms}:{})});
 }
 
+export function IdentifierFallbackBanner({fallback,fieldLabels,sourceLabel,onClear}:{
+ fallback?:IdentifierFallback;
+ fieldLabels:Record<string,string>;
+ sourceLabel:(source:Source)=>string;
+ onClear?:()=>void;
+}){
+ const kindLabels={doi:'DOI',number:t('论文编号'),arxiv_id:t('arXiv 编号'),cnki_id:t('知网编号')};
+ return <div className={fallback?'identifier-fallback-banner':undefined}>
+  {fallback&&<Icon name="info"/>}
+  <div className="identifier-fallback-status" role="status">
+   {fallback&&<>
+    <strong>{t('{kind} 直达',{kind:kindLabels[fallback.kind]})}</strong>{' '}<code>{fallback.normalized}</code>
+    <div>{identifierFallbackMessages(fallback,t,sourceLabel,field=>fieldLabels[field]||field).join(' ')}</div>
+   </>}
+  </div>
+  {onClear&&<button type="button" className="text-button" onClick={onClear}>{t('清除筛选条件')}</button>}
+ </div>;
+}
+
 /** How the query was read, which equivalents were searched and what the full-text scope is. */
-export default function SearchInsights({query,fulltext,field,onTerm}:{query?:QueryInfo;fulltext?:FulltextStatus|null;field:string;onTerm:(text:string)=>void}){
+export default function SearchInsights({query,fulltext,field,identifierFallback,onTerm}:{query?:QueryInfo;fulltext?:FulltextStatus|null;field:string;identifierFallback?:IdentifierFallback;onTerm:(text:string)=>void}){
  useLanguage();
  const concepts=(query?.groups||[]).filter(group=>group.kind==='concept');
  const related=[...new Set(concepts.flatMap(group=>group.related||[]))];
  const lines=[];
- if(query?.doi)lines.push(<p key="doi"><Icon name="search"/>{t('按 DOI 精确查找：')}<code>{query.doi}</code></p>);
- if(query?.number)lines.push(<p key="number"><Icon name="search"/>{t('按论文编号精确查找：')}<code>{query.number}</code></p>);
+ if(query?.doi&&!identifierFallback)lines.push(<p key="doi"><Icon name="search"/>
+  <span>{t('按 DOI 精确查找：')}<code>{query.doi}</code>
+   {query.match_reason==='ieee_doi_number_fallback'&&<>{' '}{t('库内 DOI 暂缺，已按文章号兜底匹配。')}</>}
+  </span>
+ </p>);
+ if(query?.number&&!identifierFallback)lines.push(<p key="number"><Icon name="search"/>{t('按论文编号精确查找：')}<code>{query.number}</code></p>);
  for(const group of concepts){
   const others=group.equivalents||[];
   lines.push(<p key={'c'+group.text}><Icon name="link"/><strong>{group.label||group.text}</strong>{query?.terms==='exact'||!others.length?<span>{t('精确匹配原写法')}</span>:<span>{t('同时匹配 {n} 种等价写法：',{n:others.length})}<em>{others.slice(0,4).join(' · ')}{others.length>4?' …':''}</em></span>}</p>);
  }
- if(field==='body'){
+ if(field==='body'&&identifierFallback?.bypassed_field!=='body'){
   if(!fulltext?.enabled)lines.push(<p key="scope" className="insight-warning"><Icon name="info"/>{t('正文检索尚未启用。')}</p>);
   else{
    lines.push(<p key="scope"><Icon name="book"/>{t('已索引 {n} 篇正文',{n:fmt(fulltext.documents)})}{fulltext.pending?t(' · {n} 篇待更新',{n:fmt(fulltext.pending)}):''}{fulltext.phase!=='ready'?' · '+t('目录同步中'):''}</p>);

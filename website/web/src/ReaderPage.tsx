@@ -24,7 +24,7 @@ import PageSizeControl,{normalizePageSize,storedPageSize,pageSizePreference} fro
 import PaperSelectionToolbar from './PaperSelectionToolbar';
 import {HomeOverview,type CnkiOverviewCount} from './Overview';
 import {validCount} from './homeOverview';
-import SearchInsights,{MatchReasons,PassageHits as IeeePassageHits,Highlighted} from './SearchInsights';
+import SearchInsights,{IdentifierFallbackBanner,MatchReasons,PassageHits as IeeePassageHits,Highlighted} from './SearchInsights';
 import PaperDetail,{readingHref} from './PaperDetail';
 import PaperSearchControls from './PaperSearchControls';
 import {AuthorLinks,AuthorSearch} from './AuthorSearch';
@@ -36,7 +36,7 @@ import {arxivCitationRecord} from './arxivCitations';
 import {decodeTexAccents} from './texAccents';
 import {arxivDate} from './arxivDate';
 import {resultSelection} from './resultSelection';
-import {activeEntries,configuredSources,cnkiKeys,effectiveSort,fieldOnlySource,fieldsFor,filtersFromSearch,blankFilters,paperKey,parsePaperKey,requestParams,searchHref,selectedSources,toggleSource,unavailableSources,type Source,type SourceNote,type SourceStatus,type UnifiedFilters} from './unifiedSearch';
+import {activeEntries,clearIdentifierFallbackFilters,configuredSources,cnkiKeys,effectiveSort,fieldOnlySource,fieldsFor,filtersFromSearch,blankFilters,paperKey,parseIdentifierFallback,parsePaperKey,requestParams,searchHref,selectedSources,toggleSource,unavailableSources,type IdentifierFallback,type Source,type SourceNote,type SourceStatus,type UnifiedFilters} from './unifiedSearch';
 import type {FulltextStatus,Index,Paper,Passage,QueryInfo,Venue} from './types';
 import './arxiv.css';
 const BatchDownloadDialog=React.lazy(()=>import('./BatchDownloadDialog'));
@@ -114,6 +114,7 @@ function UnifiedSearchPage(){
  const latestRequest=useRef(0),countAbort=useRef<AbortController|null>(null),countFrames=useRef<number[]>([]),venuesRequest=useRef<Promise<void>|null>(null);
  const [countFailed,setCountFailed]=useState(false),[venuesFailed,setVenuesFailed]=useState(false);
  const [insight,setInsight]=useState<{query?:QueryInfo;fulltext?:FulltextStatus|null;exact:boolean}>({exact:true});
+ const [identifierFallback,setIdentifierFallback]=useState<IdentifierFallback>();
  const initial=useMemo(()=>{const f=filtersFromSearch(location.search,storedPageSize());f.limit=normalizePageSize(f.limit);f.venue_tags=selectedVenueFamilies(f.venue_tags).map(x=>x.key).join(',');return f;},[]);
  const [filters,setFilters]=useState<UnifiedFilters>(initial),[applied,setApplied]=useState<UnifiedFilters>(initial),[venueText,setVenueText]=useState(initial.venue),[venues,setVenues]=useState<Venue[]>([]),[index,setIndex]=useState<Index>(),[arxivIndexed,setArxivIndexed]=useState<number|null>(null);
  const [cnkiOverview,setCnkiOverview]=useState<(CnkiOverviewCount&CnkiFilterOverview)|null>(null);
@@ -131,6 +132,7 @@ function UnifiedSearchPage(){
    const params=requestParams(f,venueNumbers);params.delete('limit');params.set('totals','only');
    const value=await api('/api/search/unified?'+params,'GET',undefined,controller.signal);
    if(request!==latestRequest.current||controller.signal.aborted)return;
+   setIdentifierFallback(parseIdentifierFallback(value.identifier_fallback));
    setCountInfo(value.sources);setTotal(typeof value.total==='number'?value.total:null);setInsight(old=>({...old,exact:value.total_exact!==false}));
    if(!value.partial&&typeof value.total!=='number')setCountFailed(true);
   }catch{if(request===latestRequest.current&&!controller.signal.aborted)setCountFailed(true);}
@@ -145,7 +147,10 @@ function UnifiedSearchPage(){
  }
  async function load(f:UnifiedFilters,more?:string){
   const request=++latestRequest.current;cancelCount();setCountFailed(false);setBusy(true);setError('');
-  if(!more){setCursor(null);setTotal(null);setCountInfo(undefined);setRowInfo(undefined);setNotes([]);dispatchResults({type:'reset'});}
+  if(!more){
+   setCursor(null);setTotal(null);setCountInfo(undefined);setRowInfo(undefined);setNotes([]);
+   setInsight({exact:true});setIdentifierFallback(undefined);dispatchResults({type:'reset'});
+  }
   if(invalidYearRange(f)){setBusy(false);setCountFailed(true);setError(t('起始年份不能晚于结束年份。'));return;}
   try{
    const params=requestParams(f,venueNumbers);
@@ -153,10 +158,17 @@ function UnifiedSearchPage(){
    params.set('totals','defer');
    const r=await api('/api/search/unified?'+params);
    if(request!==latestRequest.current)return;
+   const fallback=parseIdentifierFallback(r.identifier_fallback);
    dispatchResults({type:more?'append':'replace',rows:r.items.map(toRow)});
-   setInsight(old=>more?old:{query:r.query,fulltext:r.fulltext,exact:true});
    setCursor(r.next_cursor);setRowInfo(r.sources||{});setNotes(r.source_notes||[]);
-   if(!more)queueCount(f,request);
+   if(!more){
+    setIdentifierFallback(fallback);setInsight({query:r.query,fulltext:r.fulltext,exact:true});
+    if(fallback&&typeof r.total==='number'&&r.total_exact===true){
+     setTotal(r.total);setCountInfo(r.sources);
+    }else{
+     queueCount(f,request);
+    }
+   }
   }catch(e){
    if(request===latestRequest.current){setError((e as Error).message);setCountFailed(true);}
   }finally{
@@ -181,10 +193,12 @@ function UnifiedSearchPage(){
   if(new URLSearchParams(location.search).get('restore')!=='1')return false;
   history.replaceState({},'',searchHref(f));
   try{const s=JSON.parse(sessionStorage.getItem(restoreKey)||'null');if(s?.key!==searchHref(f))return false;
+   const fallback=parseIdentifierFallback(s.identifierFallback);
    dispatchResults({type:'replace',rows:s.rows});setCursor(s.cursor);setTotal(s.total);setRowInfo(s.rowInfo);setCountInfo(s.countInfo);setNotes(s.notes||[]);setInsight(s.insight||{exact:true});
+   setIdentifierFallback(fallback);
    requestAnimationFrame(()=>window.scrollTo(0,s.scroll));return true;}catch{return false;}
  }
- function remember(){try{sessionStorage.setItem(restoreKey,JSON.stringify({key:searchHref(applied),rows,cursor,total,rowInfo,countInfo,notes,insight,scroll:scrollY}));}catch{/* The query URL remains available. */}}
+ function remember(){try{sessionStorage.setItem(restoreKey,JSON.stringify({key:searchHref(applied),rows,cursor,total,rowInfo,countInfo,notes,insight,identifierFallback,scroll:scrollY}));}catch{/* The query URL remains available. */}}
  useEffect(()=>{
   void overview();
   if(!detail&&!restore(initial)){history.replaceState({},'',searchHref(initial));void load(initial);}
@@ -221,6 +235,10 @@ function UnifiedSearchPage(){
  // Removing one applied condition keeps the other applied values and discards unapplied drafts.
  function removeFilter(patch:Partial<UnifiedFilters>){const next={...applied,...patch};if('venue' in patch)setVenueText(next.venue);applySearch(next,next.venue);keepFocus();}
  function clearAll(){const cleared={...blankFilters(applied.limit),sources:applied.sources};setVenueText('');applySearch(cleared,'');keepFocus();}
+ function clearFallbackFilters(){
+  if(!identifierFallback)return;
+  setVenueText('');applySearch(clearIdentifierFallbackFilters(applied,identifierFallback),'');keepFocus();
+ }
  function open(number:string,href='/papers/'+number){history.pushState({},'',href);setDetail(number);window.scrollTo(0,0);}
  function back(){setDetail(null);history.pushState({},'',searchHref(applied));if(!rows.length)void load(applied);}
  function searchFromPaper(text:string){
@@ -289,6 +307,7 @@ function UnifiedSearchPage(){
   ...(appliedArxiv?selectedArxivCategories(applied.category).map(code=>({key:'category:'+code,label:arxivCategoryLabel(code),source:'arxiv' as const,remove:{category:toggleArxivCategory(applied.category,code)}})):[]),
  ];
  const activeCount=chips.length,topView=applied.view==='top';
+ const exactPaperLookup=Boolean(identifierFallback||insight.query?.doi||insight.query?.number);
  const fieldLabels:Record<string,string>={all:t('全部'),title:t('标题'),authors:t('作者'),keywords:t('关键词'),abstract:t('摘要'),body:t('正文'),categories:t('学科分类'),advisor:t('导师'),institution:t('高校'),major:t('专业'),clc:t('分类号')};
  const fields=fieldsFor(draftSources).map(field=>[field,fieldLabels[field]] as [string,string]);
  const chronological=both?t('时间从新到旧'):arxiv?t('最新投稿'):t('年份从新到旧');
@@ -299,7 +318,7 @@ function UnifiedSearchPage(){
  const unconfigured=notes.some(note=>note.code==='source_unconfigured'&&note.source==='arxiv');
  const counted=sources.filter(source=>countInfo?.[source]?.status==='ok'&&typeof countInfo[source]?.total==='number');
  const breakdown=sources.length>1&&(counted.length>1||partial)?counted.map(source=>t(sourceLabel[source])+' '+fmt(countInfo![source]!.total!)):[];
- const totalText=countFailed?t('总数暂不可用'):partial?(counted.length?'':total===null&&!countInfo?t('正在统计总数…'):''):total===null?t('正在统计总数…'):topView?t('前 {k} 篇 · 共 {n} 篇匹配',{k:fmt(rows.length),n:fmt(total)}):insight.exact?t('共 {n} 条',{n:fmt(total)}):t('至少 {n} 条',{n:fmt(total)});
+ const totalText=countFailed?t('总数暂不可用'):partial&&!identifierFallback?(counted.length?'':total===null&&!countInfo?t('正在统计总数…'):''):total===null?t('正在统计总数…'):topView?t('前 {k} 篇 · 共 {n} 篇匹配',{k:fmt(rows.length),n:fmt(total)}):insight.exact?t('共 {n} 条',{n:fmt(total)}):t('至少 {n} 条',{n:fmt(total)});
  const known=new Set(arxivCategories.map(category=>category.code)),categoryChoices=[...arxivCategories.map(category=>({code:category.code,name:category.name})),...[...new Set(rows.flatMap(row=>row.source==='arxiv'?row.paper.categories||[]:[]))].filter(code=>!known.has(code)).sort().map(code=>({code,name:''}))];
  const selectedRows=rows.filter(row=>selectedKeys.has(row.number));
  const linkParams=new URLSearchParams(activeEntries(applied));
@@ -337,14 +356,16 @@ function UnifiedSearchPage(){
     </details>
    </aside>
    <section className="results" aria-labelledby="results-title">
-    {appliedIeee&&applied.field==='authors'&&(applied.q.trim()||applied.author_id)&&<AuthorSearch query={applied.q} authorId={applied.author_id} source={applied.author_source||'ieee'} fetcher={api} onSelect={author=>applySearch({...filters,field:'authors',q:applied.q,author_source:author.source,author_id:author.author_id,author_unidentified:''})} onUnknown={()=>applySearch({...filters,field:'authors',q:applied.q,author_source:'',author_id:'',author_unidentified:'1'})}/>}
+    {appliedIeee&&applied.field==='authors'&&!exactPaperLookup&&(applied.q.trim()||applied.author_id)&&<AuthorSearch query={applied.q} authorId={applied.author_id} source={applied.author_source||'ieee'} fetcher={api} onSelect={author=>applySearch({...filters,field:'authors',q:applied.q,author_source:author.source,author_id:author.author_id,author_unidentified:''})} onUnknown={()=>applySearch({...filters,field:'authors',q:applied.q,author_source:'',author_id:'',author_unidentified:'1'})}/>}
     {appliedIeee&&(applied.author_id||applied.author_unidentified)&&<div className="selected-author" role="status"><Icon name="user"/><span>{applied.author_id?t('当前限定作者：IEEE ID ')+applied.author_id:t('当前查看：未提供作者 ID 的署名记录')}</span><button type="button" className="ghost" onClick={()=>{applySearch({...filters,author_id:'',author_source:'',author_unidentified:''});keepFocus();}}>{t('清除作者限定')}</button></div>}
     {activeCount>0&&<div className="active-filters" role="group" aria-label={t('当前条件')}><span className="active-filters-label">{t('当前条件')}</span>{chips.map(chip=><button type="button" key={chip.key} className="filter-chip" aria-label={t('移除条件：{name}',{name:(appliedBoth&&chip.source?sourceLabel[chip.source]+' ':'')+chip.label})} onClick={()=>removeFilter(chip.remove)}>{appliedBoth&&chip.source&&<SourceBadge source={chip.source}/>}<span>{chip.label}</span><Icon name="close"/></button>)}<button type="button" className="text-button" onClick={clearAll}>{t('清除全部条件')}</button></div>}
-    {applied.q.trim()&&<SearchInsights query={insight.query} fulltext={insight.fulltext} field={applied.field} onTerm={term=>applySearch({...filters,q:term})}/>}
+    {applied.q.trim()&&<SearchInsights query={insight.query} fulltext={insight.fulltext} field={applied.field} identifierFallback={identifierFallback} onTerm={term=>applySearch({...filters,q:term})}/>}
     <div className="result-toolbar"><h2 id="results-title" ref={resultsTitle} tabIndex={-1}>{topView?t('最相关论文'):applied.q?t('检索结果'):t('浏览论文')}</h2><span className="result-count" role="status">{totalText&&<span className="result-total">{totalText}{countFailed&&rowInfo&&<button type="button" className="text-button" onClick={()=>void readCount(applied,latestRequest.current)}>{t('重试统计')}</button>}</span>}{breakdown.length>0&&<span className="result-sources">{breakdown.join(' · ')}</span>}<span className="result-loaded">{t('已载入 {n} 条',{n:fmt(rows.length)})}</span></span>{!topView&&<PageSizeControl value={applied.limit} onChange={limit=>applySearch({...applied,limit},applied.venue)}/>}</div>
     {partial&&<div className="source-alert" role="alert"><Icon name="info"/><span>{t('{source} 暂时无法检索，当前结果不含该来源。',{source:unavailable.map(source=>t(sourceLabel[source])).join(' / ')})}</span><button type="button" className="text-button" disabled={busy} onClick={()=>void load(applied)}>{t('重试')}</button></div>}
-    {onlySource&&!partial&&<p className="source-note" role="status">{t('当前字段仅匹配 {source} 论文',{source:sourceLabel[onlySource]})}</p>}
+    {onlySource&&!partial&&!identifierFallback&&<p className="source-note" role="status">{t('当前字段仅匹配 {source} 论文',{source:sourceLabel[onlySource]})}</p>}
     {unconfigured&&<p className="source-note" role="status">{t('arXiv 检索暂未启用')}</p>}
+    <IdentifierFallbackBanner fallback={identifierFallback} fieldLabels={fieldLabels} sourceLabel={source=>t(sourceLabel[source])}
+     onClear={identifierFallback&&(identifierFallback.bypassed_filters.length>0||activeCount>0)?clearFallbackFilters:undefined}/>
     <PaperSelectionToolbar total={rows.length} count={selectedRows.length} disabled={busy} onAll={checked=>dispatchResults({type:'all',checked})} onCite={()=>setCitationKeys(selectedRows.map(row=>row.number))} onDownload={()=>setDownloadKeys(selectedRows.map(row=>row.number))}/>
     {error&&<div className="error-box" role="alert"><span>{t(error)}</span>{!busy&&<button type="button" className="text-button" onClick={()=>void load(applied)}>{t('重试')}</button>}</div>}
     {busy&&!rows.length?<div className="paper-list is-loading" role="status"><span className="sr-only">{t('正在检索…')}</span>{[0,1,2].map(i=><div className="paper-skeleton" key={i} aria-hidden="true"><i/><i/><i/></div>)}</div>
@@ -357,7 +378,7 @@ function UnifiedSearchPage(){
        <AuthorLinks references={p.author_refs} fallback={p.authors}/>
        <div className="paper-source"><SourceBadge source="ieee"/>{p.position&&<span className="paper-position">#{p.position}</span>}<span className="paper-year">{p.year||'—'}</span>{p.kind&&<span className="paper-kind">{contentTypeLabel(p.kind)}</span>}<div className="publication-line"><VenueTags paper={p}/><p className="publication">{p.publication}</p></div></div>
        {topView&&<MatchReasons paper={p}/>}
-       {applied.field==='body'?<IeeePassageHits paper={p} query={applied.q} terms={applied.terms} onOpen={open}/>:p.excerpt?<p className="match-excerpt"><span>{t(p.excerpt.field==='keywords'?'关键词':'摘要')}</span><Highlighted value={p.excerpt}/></p>:p.snippet&&<AbstractPreview number={p.number} preview={p.snippet} fetcher={api}/>}
+       {applied.field==='body'&&p.passages?.length?<IeeePassageHits paper={p} query={applied.q} terms={applied.terms} onOpen={open}/>:p.excerpt?<p className="match-excerpt"><span>{t(p.excerpt.field==='keywords'?'关键词':'摘要')}</span><Highlighted value={p.excerpt}/></p>:p.snippet&&<AbstractPreview number={p.number} preview={p.snippet} fetcher={api}/>}
        <div className="paper-meta"><button type="button" className="citation-trigger" aria-label={t('获取引用格式：')+(p.title||p.number)} onClick={()=>setCitationKeys([row.number])}><Icon name="quote"/>{t('引用')}</button><FavoriteButton target={favoriteTarget(row)} title={p.title||p.number}/>{p.resources?.[0]&&readingHref(p.resources[0])&&<a className="button resource-shortcut" href={readingHref(p.resources[0])} target="_blank" rel="noopener noreferrer"><Icon name="file"/>{localizedText(p.resources[0].label_i18n,p.resources[0].label)}<Icon name="external" className="icon-trailing"/></a>}<code className="paper-number" title={t('论文编号')}>{p.number}</code></div>
       </div>
      </article>;}

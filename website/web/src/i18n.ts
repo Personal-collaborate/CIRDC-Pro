@@ -1074,6 +1074,17 @@ Object.assign(messages,{"跳到主要内容":"Skip to main content","主导航":
 // Search views, full-text scope and passage location.
 Object.assign(messages,{"正文命中": "Full-text hits", "正在读取命中…": "Loading hits…", "当前正文中没有该查询的命中。": "No hits for this query in the current text.", "上一处命中": "Previous hit", "下一处命中": "Next hit", "正文版本已更新，已按段落文字重新定位。": "The text has been updated; the passage was relocated by its wording.", "当前显示的正文中未找到该段落。": "This passage was not found in the displayed text.", "退出定位": "Exit", "输入正文中的词、短语或一句原文": "Search words, phrases or a sentence in full text", "结果": "Results", "结果视图": "Result view", "全部匹配": "All matches", "最相关": "Most relevant", "返回篇数": "Number of papers", "前 {k} 篇": "Top {k}", "关闭后只匹配输入的原写法": "When off, only the spelling you typed is matched", "等价写法扩展": "Equivalent spellings", "最相关论文": "Most relevant papers", "前 {k} 篇 · 共 {n} 篇匹配": "Top {k} · {n} matching papers", "至少 {n} 条": "At least {n} results", "输入要在正文中查找的词句": "Enter text to find in full documents", "仅检索已索引正文，可尝试其他词句或切换元数据检索。": "Searches indexed full texts only; try other terms or switch to metadata.", "按 DOI 精确查找：": "Exact DOI lookup: ", "按论文编号精确查找：": "Exact paper-number lookup: ", "精确匹配原写法": "exact spelling only", "同时匹配 {n} 种等价写法：": "also matches {n} equivalent spellings: ", "已索引 {n} 篇正文": "{n} full texts indexed", "· {n} 篇待更新": "· {n} awaiting update", "目录同步中": "Catalog syncing", "检索说明": "Search details", "相关概念：": "Related concepts: ", "匹配原因": "Match reasons", "（等价写法）": " (equivalent)", "在正文中定位": "Show in text", "加载更多命中": "Load more hits", "查看本文全部 {n} 处命中": "View all {n} hits in this paper", "正文检索尚未启用。": "Full-text search is not enabled.", "本文正文尚未获取，无法在正文中定位。": "This paper's full text has not been retrieved, so it cannot be located.", "本文正文已获取，但尚未建立检索索引。": "This paper's text is retrieved but not yet indexed.", "正文目录仍在同步，暂不能确认本文是否已有正文。": "The document catalog is still synchronizing; this paper's text status is not yet known.", "原句精确命中": "Exact sentence", "近似匹配（非原句）": "Approximate (not the source sentence)", "同段包含全部检索词": "All terms in one passage", "短语命中": "Phrase match", "原句": "Exact", "近似": "Approximate", "词项": "Terms", "短语": "Phrase", "标题完全一致": "Exact title", "标题包含完整查询": "Title contains the full query", "作者姓名一致": "Author name", "DOI 精确匹配": "Exact DOI", "论文编号精确匹配": "Exact paper number", "原句精确命中（忽略大小写与标点差异）。": "Exact sentence match (case and punctuation ignored).", "未找到精确原句，以下为包含主要检索词的相近段落。": "No exact sentence match; showing passages containing the main search terms.", "同一段落包含引号内的完整短语。": "Each passage contains the complete quoted phrase.", "同一段落同时包含全部检索词。": "Each passage contains every search term."});
 
+Object.assign(messages,{
+ "arXiv 编号":"arXiv ID",
+ "{kind} 直达":"{kind} match",
+ "已直达未勾选来源 {sources} 的论文。":"Found matches in unselected sources ({sources}).",
+ "本次检索已临时忽略筛选条件，左侧配置已保留。":"Bypassed the filters for this search. Your sidebar settings are preserved.",
+ "已忽略字段限制（{field}），按精确标识查找。":"Bypassed the field restriction ({field}) to match the exact identifier.",
+ "该 IEEE 论文库内 DOI 暂缺，已按文章号兜底匹配。":"The DOI for this IEEE paper is missing from the index. Matched by article number.",
+ "库内 DOI 暂缺，已按文章号兜底匹配。":"The DOI is missing from the index. Matched by article number.",
+ "清除筛选条件":"Clear filters",
+});
+
 const storageKey='cirdc.ui.language';
 const listeners=new Set<()=>void>();
 function storedLanguage(value:unknown):Language|undefined{return value==='zh'||value==='en'?value:undefined;}
