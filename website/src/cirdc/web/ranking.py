@@ -59,9 +59,9 @@ def top(params):
         db.set_progress_handler(lambda: int(time.monotonic() - started > 4), 10000)
         venue_any = parse_venue_any(params.get('venue_any'))
         understood = interpret(params, field)
-        identifier = 'number' if 'number' in understood else 'doi' if 'doi' in understood else None
+        exact_key = 'number' if 'number' in understood else 'doi' if 'doi' in understood else None
         clauses, args, author_filtered, filtered = filter_clauses(
-            db, params, years, venue_any, exact_identifier=identifier is not None)
+            db, params, years, venue_any, exact_identifier=exact_key is not None)
         where = (' AND ' + ' AND '.join(clauses)) if clauses else ''
         groups = understood.get('groups') or []
         query_words = tokens(query) if groups else []
@@ -73,9 +73,9 @@ def top(params):
                     candidates[row['id']] = dict(row)
                     order.append(row['id'])
 
-        if identifier:
+        if exact_key:
             fallback = None if params.get('cursor') else ieee_doi_number_match(db, understood, clauses, args)
-            clause, values = fallback or ('d.' + identifier + '=?', [understood[identifier]])
+            clause, values = fallback or ('d.' + exact_key + '=?', [understood[exact_key]])
             collect('SELECT ' + COLUMNS + ' FROM docs d WHERE ' + clause + where + ' LIMIT 1', (*values, *args))
             total = len(candidates)
         elif groups:
@@ -99,11 +99,11 @@ def top(params):
                     + ' ORDER BY d.year DESC,d.order_number DESC,d.number DESC LIMIT ?', (*args, k))
             total = db.execute('SELECT COUNT(*) FROM docs d' + (' WHERE ' + ' AND '.join(clauses) if clauses else ''), args).fetchone()[0]
         ranked = []
-        for position, identifier in enumerate(order):
-            row = candidates[identifier]
+        for position, doc_id in enumerate(order):
+            row = candidates[doc_id]
             reasons, flags, matched = explain(row, groups, query_words) if groups else ([], {'exact_title': False, 'title_phrase': False, 'author_name': False}, {})
-            if identifier:
-                flags['exact_identifier'] = 'number' if understood.get('fallback_number') else identifier
+            if exact_key:
+                flags['exact_identifier'] = 'number' if understood.get('fallback_number') else exact_key
             value = score(groups, reasons, flags, position) if groups else -position
             snippet_field = next((name for name in ('abstract', 'keywords') if matched.get(name)), None)
             item = {key: row[key] for key in ('number', 'doi', 'title', 'authors', 'publication', 'year', 'kind', 'venue',

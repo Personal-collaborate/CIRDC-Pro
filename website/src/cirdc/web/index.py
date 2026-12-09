@@ -357,7 +357,7 @@ def ieee_doi_number_match(db, understood, filters, filter_args):
     where = ''.join(' AND ' + condition for condition in filters)
     if not db.execute('SELECT 1 FROM docs d WHERE ' + clause + where, (*values, *filter_args)).fetchone():
         return None
-    if db.execute('SELECT 1 FROM docs d WHERE d.doi=?' + where + ' LIMIT 1', (doi, *filter_args)).fetchone():
+    if db.execute('SELECT 1 FROM docs d WHERE d.doi=? LIMIT 1', (doi,)).fetchone():
         return None
     understood.update(match_reason='ieee_doi_number_fallback', fallback_number=number)
     return clause, values

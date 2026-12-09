@@ -290,3 +290,25 @@ def test_unified_does_not_reclassify_author_ids_or_accept_unverified_ieee_hits(i
 
     result = unified_search({'q': IEEE_DOI, 'sources': 'arxiv'}, ieee_search=ieee_search, arxiv_catalog=None)
     assert result['total'] == 0 and 'identifier_fallback' not in result
+
+
+def test_top_k_text_search_never_sets_exact_identifier_flag(identifier_client):
+    result = get(identifier_client, '/api/papers', q='Fixture paper', view='top', k='5')
+    assert result['items'] and 'exact_identifier' not in result['items'][0]['flags']
+    exact = get(identifier_client, '/api/papers', q=IEEE_DOI, view='top', k='5')
+    assert exact['items'][0]['flags']['exact_identifier'] == 'doi'
+    fallback = get(identifier_client, '/api/papers', q=HISTORIC_DOI, view='top', k='5')
+    assert fallback['items'][0]['flags']['exact_identifier'] == 'number'
+
+
+def test_ieee_doi_fallback_never_hijacks_doi_owned_by_filtered_out_paper(identifier_client):
+    with closing(connect('search.sqlite')) as db:
+        index.put_rows(db, [
+            {'number': '5555555', 'data': {'articleTitle': 'Real DOI Owner', 'publicationYear': '2026', 'publicationNumber': '4',
+             'doi': '10.1109/test.2026.5555556', 'articleContentType': 'Journals'}, 'abstract_state': 'complete', 'keywords_state': 'complete'},
+            {'number': '5555556', 'data': {'articleTitle': 'Unrelated Empty DOI Row', 'publicationYear': '2026', 'publicationNumber': '81',
+             'doi': '', 'articleContentType': 'Journals'}, 'abstract_state': 'complete', 'keywords_state': 'complete'},
+        ])
+        db.commit()
+    filtered = get(identifier_client, '/api/papers', q='10.1109/test.2026.5555556', venue='81')
+    assert filtered['total'] == 0 and filtered['items'] == []
