@@ -83,6 +83,7 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
     public_reader = interface == 'reader' and not requires_auth
     accounts = Accounts()
     resources = resource_providers if resource_providers is not None else ResourceProviders(config, interface)
+    search_demotions = getattr(resources, 'search_demotions', lambda: ('', frozenset()))
     registration = registration_open(interface, public_reader)
     cookie = 'cirdc_' + interface
     static = Path(__file__).parent / 'static'
@@ -248,11 +249,12 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
         try:
             if request.query_params.get('view', 'all') not in ('all', 'top'):
                 raise ValueError('Invalid result view')
+            token, demoted = search_demotions()
             if request.query_params.get('view') == 'top':
                 from .ranking import top
-                value = top(dict(request.query_params))
+                value = top(dict(request.query_params), demoted=demoted)
             else:
-                value = search(dict(request.query_params))
+                value = search(dict(request.query_params), demoted=demoted, demotion_token=token)
             if value['items']:
                 attach_series(value['items'])
                 attach_author_references(value['items'])
@@ -409,15 +411,15 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
         from .cnki_agent import routes as cnki_agent_routes
         routes += cnki_agent_routes(cnki_catalog)
 
-        def ieee_query(params):
+        def ieee_query(params, demoted, token):
             if params.get('field') == 'body':
                 from .fulltext import search_body
                 value = search_body(params)
             elif params.get('view') == 'top':
                 from .ranking import top
-                value = top(params)
+                value = top(params, demoted=demoted, include_tier=True)
             else:
-                value = search(params)
+                value = search(params, demoted=demoted, demotion_token=token, include_tier=True)
             if value['items']:
                 attach_series(value['items'])
                 attach_author_references(value['items'])
@@ -427,7 +429,10 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
         def unified_papers(request):
             from .unified_search import UnifiedSearchUnavailable, unified_search
             try:
-                value = unified_search(dict(request.query_params), ieee_search=ieee_query, arxiv_catalog=arxiv_catalog, cnki_catalog=cnki_catalog)
+                params = dict(request.query_params)
+                token, demoted = search_demotions() if params.get('field', '').strip().lower() != 'body' else ('', None)
+                value = unified_search(params, ieee_search=lambda query: ieee_query(query, demoted, token),
+                                       arxiv_catalog=arxiv_catalog, cnki_catalog=cnki_catalog, demotion_token=token)
                 return response(value)
             except (ValueError, TypeError):
                 return response({'error': 'invalid_query', 'message': '查询参数无效，请检查搜索词、来源、年份或翻页链接。'}, 422)
