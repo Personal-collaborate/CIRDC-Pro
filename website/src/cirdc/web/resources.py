@@ -1,5 +1,7 @@
 """Explicitly enabled, locally installed providers for related reading resources."""
 import os
+import hashlib
+import json
 from importlib.metadata import entry_points
 
 
@@ -35,6 +37,26 @@ class ResourceProviders:
                 if value is not None:
                     return value
         return None
+
+    def search_demotions(self):
+        """Combine optional metadata ordering policies into one cache revision."""
+        revisions, demoted = [], set()
+        for index, provider in enumerate(self.providers):
+            try:
+                method = getattr(provider, 'search_demotions', None)
+                if not callable(method):
+                    continue
+                token, numbers = method()
+                if not isinstance(token, str) or not isinstance(numbers, frozenset):
+                    continue
+                if not all(isinstance(number, str) for number in numbers):
+                    continue
+            except Exception:
+                continue
+            revisions.append((index, token))
+            demoted.update(numbers)
+        token = hashlib.sha256(json.dumps(revisions).encode()).hexdigest() if revisions else ''
+        return token, frozenset(demoted)
 
     def attach(self, items):
         if not self.providers:

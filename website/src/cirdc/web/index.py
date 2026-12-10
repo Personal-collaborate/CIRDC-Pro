@@ -15,7 +15,7 @@ from html import unescape
 from .settings import (WRITER_BUSY_TIMEOUT, cleanup, connect, managed, mysql_transaction,
                        retry_database, sqlite_busy, sqlite_transaction, state_dir, transient_database_error)
 from .venues import parse_venue_any, add_filter as add_venue_filter
-from .query import article_number, describe, fts_expression, ieee_doi_fallback_target, normalize_doi, parse
+from .query import article_number, describe, fts_expression, ieee_doi_fallback_target, normalize_doi, parse, tokens
 
 
 FTS_COLUMNS = 'title,authors,keywords,abstract'
@@ -390,7 +390,30 @@ def small_match_set(db, groups, field, filters, filter_args, expression):
                                           (expression,))]
 
 
-def _search_uncached(params):
+def demotion_filter(db, demoted, use_fts, title_words, *, title_column):
+    numbers = 'SELECT value FROM json_each(?)'
+    membership = ('+search.rowid IN (SELECT id FROM docs WHERE number IN (' + numbers + '))'
+                  if use_fts else 'd.number IN (' + numbers + ')')
+    if title_words:
+        db.create_function('exact_search_title', 1, lambda title: tokens(title) == title_words, deterministic=True)
+        membership = f'CASE WHEN {membership} THEN NOT exact_search_title({title_column}) ELSE 0 END'
+    return membership, json.dumps(sorted(demoted))
+
+
+def page_boundary(ranked, position):
+    if ranked:
+        clause = '(search.rank>? OR (search.rank=? AND search.rowid>?))'
+        return clause, (float(position['rank']), float(position['rank']), int(position['index_id']))
+    clause = '(d.year<? OR (d.year=? AND (d.order_number<? OR (d.order_number=? AND d.number<?))))'
+    year, order, number = int(position['year']), str(position['order_number']), str(position['number'])
+    return clause, (year, year, order, order, number)
+
+
+def _demotion_token(demoted, token):
+    return token or (hashlib.sha256(json.dumps(sorted(demoted)).encode()).hexdigest() if demoted else '')
+
+
+def _search_uncached(params, *, demoted=None, include_tier=False, demotion_token=''):
     totals = params.get('totals', 'include')
     if totals not in ('include', 'defer', 'only'):
         raise ValueError('Invalid totals mode')
@@ -427,18 +450,30 @@ def _search_uncached(params):
         clauses += extra; args += extra_args
         ranked = use_fts and order == 'relevance'
         count_clauses, count_args = list(clauses), tuple(args)
-        fingerprint = hashlib.sha256(json.dumps({k: str(v) for k, v in sorted(params.items()) if k not in ('cursor', 'totals')}, sort_keys=True).encode()).hexdigest()[:16]
+        if understood.get('number') or understood.get('doi'):
+            demoted = None
+        fingerprint_fields = {k: str(v) for k, v in params.items() if k not in ('cursor', 'totals')}
+        if demotion_token := _demotion_token(demoted, demotion_token):
+            fingerprint_fields['demotion_token'] = demotion_token
+        if include_tier:
+            # A unified page may replay a keyset boundary with a different window size.
+            fingerprint_fields.pop('limit', None)
+        fingerprint = hashlib.sha256(json.dumps(fingerprint_fields, sort_keys=True).encode()).hexdigest()[:16]
+        position, tier = None, 0
         if params.get('cursor') and totals != 'only':
             try:
-                cursor = json.loads(base64.urlsafe_b64decode(str(params['cursor']) + '==='))
-                if cursor['query'] != fingerprint:
+                position = json.loads(base64.urlsafe_b64decode(str(params['cursor']) + '==='))
+                if not isinstance(position, dict):
                     raise ValueError()
-                if ranked:
-                    clauses.append('(search.rank>? OR (search.rank=? AND search.rowid>?))')
-                    args.extend([float(cursor['rank']), float(cursor['rank']), int(cursor['index_id'])])
+                tier = position.get('tier', 0)
+                if include_tier and not demotion_token and 'tier' not in position:
+                    legacy = {**fingerprint_fields, 'limit': str(params['limit'])} if 'limit' in params else fingerprint_fields
+                    legacy_fingerprint = hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest()[:16]
                 else:
-                    clauses.append('(d.year<? OR (d.year=? AND (d.order_number<? OR (d.order_number=? AND d.number<?))))')
-                    args.extend([int(cursor['year']), int(cursor['year']), str(cursor['order_number']), str(cursor['order_number']), str(cursor['number'])])
+                    legacy_fingerprint = fingerprint
+                if position['query'] not in (fingerprint, legacy_fingerprint) or tier not in (0, 1) or (tier and not demoted):
+                    raise ValueError()
+                page_boundary(ranked, position)
             except (ValueError, KeyError, TypeError, json.JSONDecodeError):
                 raise ValueError('Invalid page cursor') from None
         impossible = False
@@ -462,10 +497,28 @@ def _search_uncached(params):
         outer_sort = 'h.score,h.id' if ranked else 'd.year DESC,d.order_number DESC,d.number DESC'
         # Rank only identifiers first; fetching abstracts for every candidate makes common
         # searches proportional to the full text payload instead of the selected page.
-        where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
-        hits = ('SELECT ' + row_id + ' AS id,' + score + ' AS score FROM ' + source
-                + where + ' ORDER BY ' + sort + ' LIMIT ?')
-        page_args = (*args, size + 1)
+        def fetch(boundary, limit, restriction=None):
+            conditions, values = list(clauses), list(args)
+            if boundary is not None:
+                clause, keys = page_boundary(ranked, boundary)
+                conditions.append(clause)
+                values.extend(keys)
+            if restriction is not None:
+                clause, numbers = restriction
+                conditions.append(clause)
+                values.append(numbers)
+            where = ' WHERE ' + ' AND '.join(conditions) if conditions else ''
+            hits = ('SELECT ' + row_id + ' AS id,' + score + ' AS score FROM ' + source
+                    + where + ' ORDER BY ' + sort + ' LIMIT ?')
+            values.append(limit)
+            if small_matches is not None and len(small_matches) == 1 and restriction is None:
+                # A single match needs no corpus-wide BM25 score for ordering.
+                hits, values = 'SELECT ? AS id,0.0 AS score', small_matches
+            sql = ('WITH hits AS (' + hits + ') '
+                   'SELECT d.number,d.doi,d.title,d.authors,d.publication,d.year,d.kind,d.venue,'
+                   'd.abstract_state,d.keywords_state,d.updated,d.order_number,substr(d.abstract,1,400) AS snippet,'
+                   'h.score AS rank,h.id AS index_id FROM hits h CROSS JOIN docs d ON d.id=h.id ORDER BY ' + outer_sort)
+            return [dict(r) for r in db.execute(sql, values)]
         started = time.monotonic()
         db.set_progress_handler(lambda: int(time.monotonic() - started > 4), 10000)
         count_source = 'search' if use_fts and not filtered else source
@@ -485,20 +538,25 @@ def _search_uncached(params):
                 total = db.execute(count_sql, count_args).fetchone()[0]
         rows = []
         if not impossible and total != 0 and small_matches != [] and totals != 'only':
-            if small_matches is not None and len(small_matches) == 1:
-                # A single match needs no corpus-wide BM25 score for ordering.
-                hits = 'SELECT ? AS id,0.0 AS score'
-                page_args = (small_matches[0],)
-            sql = ('WITH hits AS (' + hits + ') '
-                   'SELECT d.number,d.doi,d.title,d.authors,d.publication,d.year,d.kind,d.venue,'
-                   'd.abstract_state,d.keywords_state,d.updated,d.order_number,substr(d.abstract,1,400) AS snippet,'
-                   'h.score AS rank,h.id AS index_id FROM hits h CROSS JOIN docs d ON d.id=h.id ORDER BY ' + outer_sort)
-            rows = [dict(r) for r in db.execute(sql, page_args)]
+            if demoted:
+                words = tokens(query) if use_fts and field in ('all', 'title') else []
+                rows = tiered_page(db, fetch, size, position, tier, demoted, use_fts, words, small_matches)
+            else:
+                rows = fetch(position, size + 1)
+                if include_tier:
+                    for row in rows:
+                        row['_tier'] = 0
         cursor = None
         if len(rows) > size:
             rows = rows[:size]
             last = rows[-1]
-            cursor = base64.urlsafe_b64encode(json.dumps({'query': fingerprint, **{k: last[k] for k in ['rank', 'index_id', 'number', 'year', 'order_number']}}).encode()).decode().rstrip('=')
+            keys = {k: last[k] for k in ('rank', 'index_id', 'number', 'year', 'order_number')}
+            if demoted:
+                keys['tier'] = last['_tier']
+            cursor = base64.urlsafe_b64encode(json.dumps({'query': fingerprint, **keys}).encode()).decode().rstrip('=')
+        if demoted and not include_tier:
+            for row in rows:
+                row.pop('_tier')
         try:
             stale = time.time() - datetime.fromisoformat(meta['checked_at']).timestamp() > 120
         except (KeyError, TypeError, ValueError):
@@ -506,6 +564,43 @@ def _search_uncached(params):
         return {'items': rows, 'total': total, 'next_cursor': cursor, 'index': meta, 'query': public_query(understood),
                 'partial': meta.get('phase') != 'ready' or bool(meta.get('error')) or stale or
                            (author_filtered and meta.get('authors_phase') != 'ready')}
+
+
+def tiered_page(db, fetch, size, position, tier, demoted, use_fts, words, small_matches):
+    def is_demoted(row):
+        return row['number'] in demoted and (not words or tokens(row['title']) != words)
+
+    if small_matches is not None and len(small_matches) == 1:
+        row, = fetch(None, 1)
+        return [{**row, '_tier': int(is_demoted(row))}]
+    target = size + 1
+    rows, restriction = [], None
+    if not tier:
+        may_have_demoted = position is not None
+        while len(rows) < target:
+            batch = fetch(position, target)
+            before = len(rows)
+            for row in batch:
+                if not is_demoted(row):
+                    rows.append({**row, '_tier': 0})
+                    if len(rows) == target:
+                        return rows
+            may_have_demoted |= len(rows) - before < len(batch)
+            if len(batch) < target:
+                if not may_have_demoted:
+                    return rows
+                break
+            position = batch[-1]
+            if len(rows) == before:
+                restriction = demotion_filter(db, demoted, use_fts, words, title_column='search.title')
+                clause, numbers = restriction
+                rows.extend({**row, '_tier': 0} for row in fetch(position, target - len(rows), ('NOT (' + clause + ')', numbers)))
+                break
+        position = None
+    if len(rows) < target:
+        restriction = restriction or demotion_filter(db, demoted, use_fts, words, title_column='search.title')
+        rows.extend({**row, '_tier': 1} for row in fetch(position, target - len(rows), restriction))
+    return rows
 
 
 def public_query(understood):
@@ -553,21 +648,24 @@ def _generation():
         return _GENERATION_DB, version
 
 
-def search(params):
+def search(params, *, demoted=None, include_tier=False, demotion_token=''):
     """Share repeated reads; any committed index change invalidates cached results."""
     if params.get('totals', 'include') not in ('include', 'defer', 'only'):
         raise ValueError('Invalid totals mode')
+    demotion_token = _demotion_token(demoted, demotion_token)
+    options = (dict(demoted=demoted, include_tier=include_tier, demotion_token=demotion_token)
+               if demotion_token or include_tier else {})
     if params.get('totals') == 'only':
         doi = normalize_doi(params.get('q')) if params.get('cursor') else None
         if doi and ieee_doi_fallback_target(doi):
             # This indexed count keeps the cursor to suppress the first-page DOI fallback.
-            return _search_uncached({k: v for k, v in params.items() if k not in ('limit', 'sort')})
+            return _search_uncached({k: v for k, v in params.items() if k not in ('limit', 'sort')}, **options)
         # A count depends on the match set, not the page size, cursor or ordering.
         params = {k: v for k, v in params.items() if k not in ('limit', 'cursor', 'sort')}
     generation = _generation()
     if generation is None:
-        return _search_uncached(params)
-    key = (*generation, json.dumps(params, sort_keys=True, default=str))
+        return _search_uncached(params, **options)
+    key = (*generation, json.dumps(params, sort_keys=True, default=str), demotion_token, include_tier)
     leader = False
     result = None
     with _RESULT_LOCK:
@@ -585,7 +683,7 @@ def search(params):
     if result is None:
         if leader:
             try:
-                result = _search_uncached(params)
+                result = _search_uncached(params, **options)
             except BaseException as error:
                 with _RESULT_LOCK:
                     _PENDING.pop(key, None)

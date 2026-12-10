@@ -67,7 +67,8 @@ def _decode_cursor(token: str, expected_fingerprint: str) -> dict[str, Any]:
     return data
 
 
-def _fingerprint(params: dict[str, Any], selected_sources: list[str], field: str, sort: str, view: str, top_k: int) -> str:
+def _fingerprint(params: dict[str, Any], selected_sources: list[str], field: str, sort: str, view: str, top_k: int,
+                 demotion_token: str = '') -> str:
     key = {
         'sources': selected_sources,
         'q': str(params.get('q') or '').strip(),
@@ -83,6 +84,8 @@ def _fingerprint(params: dict[str, Any], selected_sources: list[str], field: str
         **{name: str(params.get(name) or '') for name in IEEE_FILTER_KEYS},
         **({'cnki': {name: str(params.get(name) or '') for name in CNKI_FILTER_KEYS}} if 'cnki' in selected_sources else {}),
     }
+    if demotion_token and 'ieee' in selected_sources and field in IEEE_FIELDS - {'body'}:
+        key['demotion_token'] = demotion_token
     return hashlib.sha256(json.dumps(key, sort_keys=True).encode('utf-8')).hexdigest()[:24]
 
 
@@ -372,6 +375,7 @@ def unified_search(
     ieee_search: Callable[[dict[str, Any]], dict[str, Any]],
     arxiv_catalog: Any | None,
     cnki_catalog: Any | None = None,
+    demotion_token: str = '',
 ) -> dict[str, Any]:
     """Execute a unified search across the selected configured catalogs."""
     selected = parse_sources(params.get('sources') or params.get('source'))
@@ -445,7 +449,7 @@ def unified_search(
 
     category = str(params.get('category') or '').strip()
     english_query = _english_concepts(query) if 'cnki' in selected and field in {'all', 'title', 'abstract', 'keywords', 'body'} and terms != 'exact' else query
-    fingerprint = _fingerprint(params, selected, field, sort, normalized_view, top_k)
+    fingerprint = _fingerprint(params, selected, field, sort, normalized_view, top_k, demotion_token)
 
     cursor_state: dict[str, Any] = {
         'ieee_cursor': None,
@@ -624,14 +628,15 @@ def unified_search(
                 break
             def rank(name):
                 item = entries[name][positions[name]][0]
+                priority = -item.get('_tier', 0) if name == 'ieee' else 0
                 if use_rrf:
-                    return (1.0 / (RRF_K + consumed[name] + positions[name] + 1), _item_year(item),
+                    return (priority, 1.0 / (RRF_K + consumed[name] + positions[name] + 1), _item_year(item),
                             {'ieee': 1, 'arxiv': 0, 'cnki': -1}[name])
                 chronological = _chronological_key(name, item)
                 if metric_field:
                     value = item.get(metric_field) if name == 'cnki' else None
-                    return (value is not None, value or 0, *chronological)
-                return chronological
+                    return (priority, value is not None, value or 0, *chronological)
+                return (priority, *chronological)
             name = max(candidates, key=rank)
             entry = entries[name][positions[name]]
             item = {**entry[0], 'source': name}
@@ -697,6 +702,9 @@ def unified_search(
             enabled = bool(fulltext.get('enabled') or cnki_ft.get('enabled'))
             fulltext = {**cnki_ft, **fulltext, 'enabled': enabled, 'phase': 'ready' if enabled else 'missing',
                         'documents': int(fulltext.get('documents') or 0) + int(cnki_ft.get('documents') or 0)}
+
+    for item in merged_items:
+        item.pop('_tier', None)
 
     return {
         'items': merged_items,

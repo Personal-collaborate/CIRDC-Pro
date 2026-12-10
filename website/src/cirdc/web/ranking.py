@@ -1,7 +1,7 @@
 """Paper-level Top-K ranking for metadata fields, with explicit match reasons."""
 import time
 from contextlib import closing
-from .index import filter_clauses, ieee_doi_number_match, interpret, metadata, public_query, validate_year_range
+from .index import demotion_filter, filter_clauses, ieee_doi_number_match, interpret, metadata, public_query, validate_year_range
 from .query import excerpt, fts_expression, locate, phrase_expression, tokens
 from .settings import connect
 from .venues import parse_venue_any
@@ -43,7 +43,7 @@ def score(groups, reasons, flags, position):
     return value
 
 
-def top(params):
+def top(params, *, demoted=None, include_tier=False):
     years = validate_year_range(params)
     k = max(1, min(100, int(params.get('k', 20))))
     field = params.get('field', 'all')
@@ -66,12 +66,24 @@ def top(params):
         groups = understood.get('groups') or []
         query_words = tokens(query) if groups else []
         candidates, order = {}, []
+        tiers = {}
+        membership = demotion_filter(db, demoted, bool(groups), query_words, title_column='d.title') if demoted and not exact_key else None
 
-        def collect(sql, values):
+        def collect(sql, values, tier=0):
             for row in db.execute(sql, values):
                 if row['id'] not in candidates:
                     candidates[row['id']] = dict(row)
                     order.append(row['id'])
+                    tiers[row['id']] = tier
+
+        def collect_tier(source, conditions, values, sort, limit, tier):
+            if membership:
+                clause, numbers = membership
+                conditions = [*conditions, clause if tier else 'NOT (' + clause + ')']
+                values = (*values, numbers)
+            search_where = ' WHERE ' + ' AND '.join(conditions) if conditions else ''
+            collect('SELECT ' + COLUMNS + ' FROM ' + source + search_where + ' ORDER BY ' + sort + ' LIMIT ?',
+                    (*values, limit), tier)
 
         if exact_key:
             fallback = None if params.get('cursor') else ieee_doi_number_match(db, understood, clauses, args)
@@ -81,22 +93,27 @@ def top(params):
         elif groups:
             expression = fts_expression(groups, None if field == 'all' else field)
             join = 'search CROSS JOIN docs d INDEXED BY docs_facets_by_id ON d.id=search.rowid'
-            collect('SELECT ' + COLUMNS + ' FROM ' + join + ' WHERE search MATCH ?' + where + ' ORDER BY search.rank LIMIT ?',
-                    (expression, *args, CANDIDATES))
+            searches = [(expression, CANDIDATES)]
             # Whole-title and full-name phrases can rank below long abstracts in BM25; recall them directly.
             if len(query_words) >= 3 and field in ('all', 'title'):
-                collect('SELECT ' + COLUMNS + ' FROM ' + join + ' WHERE search MATCH ?' + where + ' ORDER BY search.rank LIMIT 50',
-                        (phrase_expression(query_words, 'title'), *args))
+                searches.append((phrase_expression(query_words, 'title'), 50))
             if 2 <= len(query_words) <= 5 and field in ('all', 'authors'):
-                collect('SELECT ' + COLUMNS + ' FROM ' + join + ' WHERE search MATCH ?' + where + ' ORDER BY search.rank LIMIT 100',
-                        (phrase_expression(query_words, 'authors'), *args))
+                searches.append((phrase_expression(query_words, 'authors'), 100))
+            def collect_fts(tier):
+                for match, limit in searches:
+                    collect_tier(join, ['search MATCH ?', *clauses], (match, *args), 'search.rank', limit, tier)
+            collect_fts(0)
+            if membership and len(order) < k:
+                collect_fts(1)
             count = ('SELECT COUNT(*) FROM search' if not filtered else 'SELECT COUNT(*) FROM ' + join) + ' WHERE search MATCH ?' + where
             total = db.execute(count, (expression, *args)).fetchone()[0]
         else:
             # Browsing or author-identity results have no text score; keep their stable year order.
             source = 'docs d INDEXED BY docs_year' if not clauses else 'docs d'
-            collect('SELECT ' + COLUMNS + ' FROM ' + source + (' WHERE ' + ' AND '.join(clauses) if clauses else '')
-                    + ' ORDER BY d.year DESC,d.order_number DESC,d.number DESC LIMIT ?', (*args, k))
+            sort = 'd.year DESC,d.order_number DESC,d.number DESC'
+            collect_tier(source, clauses, args, sort, k, 0)
+            if membership and len(order) < k:
+                collect_tier(source, clauses, args, sort, k - len(order), 1)
             total = db.execute('SELECT COUNT(*) FROM docs d' + (' WHERE ' + ' AND '.join(clauses) if clauses else ''), args).fetchone()[0]
         ranked = []
         for position, doc_id in enumerate(order):
@@ -109,11 +126,14 @@ def top(params):
             item = {key: row[key] for key in ('number', 'doi', 'title', 'authors', 'publication', 'year', 'kind', 'venue',
                                                'abstract_state', 'keywords_state', 'updated', 'order_number')}
             item.update(snippet=row['abstract'][:400], rank=value, reasons=reasons, flags=flags,
+                        _tier=tiers[doc_id],
                         excerpt=({'field': snippet_field, **excerpt(row[snippet_field], matched[snippet_field])} if snippet_field else None))
             ranked.append(item)
-        ranked.sort(key=lambda item: -item['rank'])
+        ranked.sort(key=lambda item: (item['_tier'], -item['rank']))
         for index, item in enumerate(ranked[:k], 1):
             item['position'] = index
+            if not include_tier:
+                item.pop('_tier')
         return {'items': [] if params.get('totals') == 'only' else ranked[:k], 'total': total, 'view': 'top', 'k': k, 'candidates': len(order),
                 'index': meta, 'query': public_query(understood), 'next_cursor': None,
                 'partial': meta.get('phase') != 'ready' or bool(meta.get('error')) or
