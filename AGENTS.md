@@ -121,3 +121,8 @@ with `sh tools/setup.sh`; instructions are in README.md and README_CN.md.
 - Do not add forced-selection or historical collector entrypoints to this engine.
 - Preserve the current frozen repair batch; its failure records and pending exports
   prevent retirement. Machine-specific locators remain outside Git.
+
+## Multi-agent review and dispatch boundary
+
+- Keep advisory architecture review separate from isolated implementation worktrees: architects remain read-only on the main checkout and hand off implementation, local merges, and service operations through the domain coordinator.
+- Record intermediate progress on the task ledger rather than sending progress-only wakeups; limit adversarial code reviews to blocking `P0`/`P1` defects with a 2-round cap before escalating.
