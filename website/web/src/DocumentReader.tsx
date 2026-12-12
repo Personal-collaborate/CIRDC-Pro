@@ -15,6 +15,8 @@ import {ResourceFlow,queryDelay,terminal,type Feedback} from './resourceRecovery
 import {ResourceFeedback} from './ResourceFeedback';
 import {restoreReferenceCitations,restoreExplicitReferenceCitations} from './paperReferenceData';
 import {blockRanges,blockText,findPassage,passageBlocks,type FocusResult,type PassageFocus} from './passageLocate';
+import DocumentImageViewer from './DocumentImageViewer';
+import {describeDocumentImage,viewerImages,type DocumentImageInfo,type DocumentImagePaperMeta} from './documentImageMeta';
 
 type Fetcher=(path:string,method?:string,data?:unknown)=>Promise<any>;
 type Resource={href:string;kind?:string};
@@ -30,12 +32,12 @@ export function arxivToc(entries:TocEntry[],arxiv:boolean){
 }
 const sourceLabels:Record<string,string>={cnki_caj_parse:'来源：CAJ 解析',cnki_pdf_parse:'来源：PDF 转换',pdf_parse:'来源：PDF 转换',arxiv_html:'来源：arXiv HTML',arxiv_source:'来源：TeX 源码转换'};
 /** `paperSource` names where the paper comes from; arXiv adaptations follow it, whichever path produced the text. */
-export function DocumentReader({resource,fetcher,onReady,paperNumber,onReference,focus,onFocusResult,automatic=true,paperSource='ieee'}:{automatic?:boolean;paperSource?:'ieee'|'arxiv';resource?:Resource;fetcher:Fetcher;onReady?:()=>void;paperNumber?:string;onReference?:(order:number,source:HTMLElement)=>void;focus?:PassageFocus|null;onFocusResult?:(result:FocusResult)=>void}){
+export function DocumentReader({resource,fetcher,onReady,paperNumber,onReference,focus,onFocusResult,automatic=true,paperSource='ieee',paperMeta}:{automatic?:boolean;paperMeta?:DocumentImagePaperMeta;paperSource?:'ieee'|'arxiv';resource?:Resource;fetcher:Fetcher;onReady?:()=>void;paperNumber?:string;onReference?:(order:number,source:HTMLElement)=>void;focus?:PassageFocus|null;onFocusResult?:(result:FocusResult)=>void}){
  const [expanded,setExpanded]=useState(true),contentId=useId();
  const readyCallback=useRef(onReady);useEffect(()=>{readyCallback.current=onReady;},[onReady]);
  const referenceCallback=useRef(onReference);useEffect(()=>{referenceCallback.current=onReference;},[onReference]);
  const focusCallback=useRef(onFocusResult);useEffect(()=>{focusCallback.current=onFocusResult;},[onFocusResult]);
- const [value,setValue]=useState<any>(),[body,setBody]=useState(''),[error,setError]=useState(''),[image,setImage]=useState<{src:string;alt:string}|null>(null);
+ const [value,setValue]=useState<any>(),[body,setBody]=useState(''),[error,setError]=useState(''),[viewer,setViewer]=useState<{images:DocumentImageInfo[];index:number;trigger:HTMLImageElement}|null>(null);
  const [requestFailure,setRequestFailure]=useState<Feedback>();
  const [pdfChoice,setPdfChoice]=useState<{href:string;version:string}>(),[pdfSubmitting,setPdfSubmitting]=useState(false),[pdfError,setPdfError]=useState('');
  const pdfSubmission=useRef(false),loadedResource=useRef('');
@@ -80,7 +82,7 @@ export function DocumentReader({resource,fetcher,onReady,paperNumber,onReference
  const pdfBusy=pdfSubmitting||['queued','fetching','body_ready'].includes(value?.pdf_reparse?.state);
  async function changePDF(){
   if(!resource||pdfSubmission.current)return;
-  if(otherPDF){setPdfError('');setImage(null);setPdfChoice({href:resource.href,version:otherPDF.version});return;}
+  if(otherPDF){setPdfError('');setViewer(null);setPdfChoice({href:resource.href,version:otherPDF.version});return;}
   if(pdfBusy)return;
   const request=current.current;pdfSubmission.current=true;setPdfSubmitting(true);setPdfError('');
   try{await fetcher(localURL(value.pdf_reparse.href),'POST',{version:value.document.version});if(request===current.current)setRetry(n=>n+1);}
@@ -194,11 +196,18 @@ export function DocumentReader({resource,fetcher,onReady,paperNumber,onReference
   if(!node||!Number.isSafeInteger(order)||order<1)return false;
   referenceCallback.current(order,node);return true;
  }
+ /** Opens the viewer on a figure, with every loaded figure of this document available for navigation. */
+ function openViewer(node:HTMLImageElement){
+  const container=element.current;if(!container)return;
+  const nodes=viewerImages(container),index=nodes.indexOf(node);if(index<0)return;
+  const placeholders=[t('图片暂不可用'),'图片暂不可用'];
+  setViewer({images:nodes.map(img=>describeDocumentImage(img,placeholders)),index,trigger:node});
+ }
  if(!resource)return null;
  return <div className={'document-reader-layout'+(expanded&&body&&toc.length?' has-toc':'')}>
 {expanded&&!!body&&!!toc.length&&<details ref={tocElement} className="document-toc" open={tocOpen} onToggle={event=>setTocOpen(event.currentTarget.open)}><summary><span>{t('章节目录')}</span><span className="document-toc-current"><ScientificTitle value={toc.find(entry=>entry.id===activeSection)?.title||''}/></span></summary><nav aria-label={t('章节目录')}>{toc.map(entry=><a className={'level-'+entry.level} key={entry.id} href={'#'+entry.id} aria-current={activeSection===entry.id?'location':undefined} onClick={event=>{if(event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.altKey&&!event.shiftKey){if(!window.matchMedia(sidebarQuery).matches)setTocOpen(false);}}}><ScientificTitle value={entry.title}/></a>)}</nav></details>}
   <section className="panel document-reader" aria-label={t('文章正文')}>
-  <div className="section-heading references-heading"><h2><button type="button" className="reference-toggle" aria-label={expanded?t('收起正文'):t('展开正文')} aria-controls={contentId} aria-expanded={expanded} onClick={()=>{setImage(null);setExpanded(value=>!value);}}>{t('文章正文')}</button></h2>{expanded&&<span className={'badge '+(value?.state||'queued')}>{t(contentLabel(value))}</span>}</div>
+  <div className="section-heading references-heading"><h2><button type="button" className="reference-toggle" aria-label={expanded?t('收起正文'):t('展开正文')} aria-controls={contentId} aria-expanded={expanded} onClick={()=>{setViewer(null);setExpanded(value=>!value);}}>{t('文章正文')}</button></h2>{expanded&&<span className={'badge '+(value?.state||'queued')}>{t(contentLabel(value))}</span>}</div>
   <div id={contentId} hidden={!expanded}>
   <p className="muted document-progress" role="status">{value?.document?<>{t(sourceLabels[value.document.source]||'来源：官网正文')}{' · '}{t('图片资源：')}{value.document.assets_ready} / {value.document.assets_total}{t(' · 获取时间：')}{value.document.fetched_at?new Date(value.document.fetched_at).toLocaleString(locale()):'—'}</>:t(value?.next_action?'':contentReason(value))}</p>
   {value?.document?.source==='pdf_parse'&&value?.pdf_reparse&&<div className="pdf-parse-control">
@@ -214,9 +223,9 @@ export function DocumentReader({resource,fetcher,onReady,paperNumber,onReference
   {pdfRetryable(value)&&<button type="button" onClick={()=>{retryRequested.current=true;setRetry(n=>n+1)}}>{t('重试转换')}</button>}
   {!value?.next_action&&!value?.document&&value?.job?.kind==='ieee_html'&&value?.state==='failed'&&<button type="button" onClick={()=>{retryRequested.current=true;setRetry(n=>n+1)}}>{t('重试获取正文')}</button>}
    <div className="document-layout">
-    {body&&<div className="document-body" data-document-source={value?.document?.source} data-paper-source={paperSource} data-copy-content="body" ref={element} dangerouslySetInnerHTML={{__html:body}} onErrorCapture={event=>{const node=event.target;if(node instanceof HTMLImageElement){node.dataset.failed='1';node.alt=t('图片暂不可用')}}} onKeyDown={event=>{const node=event.target instanceof Element?event.target.closest('.document-citation-link[role="button"]'):null;if(node&&['Enter',' '].includes(event.key)&&activateReference(node))event.preventDefault();}} onClick={event=>{const node=event.target;if(event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.altKey&&!event.shiftKey&&activateReference(node)){event.preventDefault();return;}if(node instanceof Element&&node.closest('a.document-reference-link')&&event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.altKey&&!event.shiftKey&&!window.matchMedia(sidebarQuery).matches)setTocOpen(false);if(node instanceof HTMLImageElement&&node.dataset.failed!=='1'&&node.complete&&node.naturalWidth>0){event.preventDefault();setImage({src:node.src,alt:node.alt});}}}/>}
+    {body&&<div className="document-body" data-document-source={value?.document?.source} data-paper-source={paperSource} data-copy-content="body" ref={element} dangerouslySetInnerHTML={{__html:body}} onErrorCapture={event=>{const node=event.target;if(node instanceof HTMLImageElement){node.dataset.failed='1';node.alt=t('图片暂不可用')}}} onKeyDown={event=>{const node=event.target instanceof Element?event.target.closest('.document-citation-link[role="button"]'):null;if(node&&['Enter',' '].includes(event.key)&&activateReference(node))event.preventDefault();}} onClick={event=>{const node=event.target;if(event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.altKey&&!event.shiftKey&&activateReference(node)){event.preventDefault();return;}if(node instanceof Element&&node.closest('a.document-reference-link')&&event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.altKey&&!event.shiftKey&&!window.matchMedia(sidebarQuery).matches)setTocOpen(false);if(node instanceof HTMLImageElement&&node.dataset.failed!=='1'&&node.complete&&node.naturalWidth>0){event.preventDefault();openViewer(node);}}}/>}
    </div>
-  {image&&<div className="document-lightbox" role="dialog" aria-modal="true" aria-label={t('查看大图')} onClick={()=>setImage(null)}><button type="button" className="lightbox-close" onClick={()=>setImage(null)}>{t('关闭')}</button><img src={image.src} alt={image.alt}/></div>}
+  {viewer&&<DocumentImageViewer key={viewer.trigger.src+':'+viewer.index} images={viewer.images} initialIndex={viewer.index} trigger={viewer.trigger} meta={paperMeta} onClose={()=>setViewer(null)}/>}
   </div>
   </section>
  </div>;

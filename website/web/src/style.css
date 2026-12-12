@@ -596,7 +596,7 @@ details.raw{margin-top:0}
 .document-body[data-document-source^="arxiv_"] figcaption{font-family:var(--font-sans);font-size:calc(14px * var(--reader-font-scale,1));line-height:1.65}
 
 .document-body img{display:block;max-width:100%;height:auto;margin:20px auto;border-radius:4px;cursor:zoom-in}
-.document-body img:not([data-failed="1"]),.document-lightbox img{background:var(--theme-figure-bg)}
+.document-body img:not([data-failed="1"]){background:var(--theme-figure-bg)}
 .document-body img[data-failed="1"]{min-height:50px;border:1px dashed var(--theme-border);background:var(--theme-surface);color:var(--theme-muted);cursor:default}
 .document-body table{display:block;max-width:100%;overflow-x:auto;border-collapse:collapse;font-family:var(--font-sans);font-size:calc(13px * var(--reader-font-scale,1))}
 .document-body td,.document-body th{padding:7px 10px;border:1px solid var(--theme-border);white-space:normal}
@@ -628,9 +628,6 @@ details.raw{margin-top:0}
 .reference-toggle.document-math-source-toggle:hover:not(:disabled){text-decoration:underline;text-underline-offset:3px}
 .document-math-source-code{max-width:100%;padding:12px 14px;border:1px solid var(--theme-border);border-radius:var(--radius);background:var(--theme-code-bg);color:var(--theme-text);font:.82em/1.65 var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;tab-size:2}
 .document-math-source-code:not([hidden]){display:block}
-.document-lightbox{position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;padding:64px 20px 20px;background:var(--theme-lightbox-bg);cursor:zoom-out}
-.document-lightbox>img{max-width:100%;max-height:calc(100dvh - 90px);object-fit:contain;border-radius:4px}
-.document-lightbox>.lightbox-close{position:absolute;top:14px;right:16px;border-color:transparent;background:var(--theme-surface);color:var(--theme-text)}
 
 /* ---------- References and citations ---------- */
 .paper-references,.paper-citations,.paper-patent-citations,.paper-citation-panel{min-width:0;scroll-margin-top:24px}

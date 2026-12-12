@@ -20,6 +20,7 @@ import PaperReferences from './PaperReferences';
 import type {ReferenceJump} from './paperReferenceData';
 import type {FocusResult,PassageFocus} from './passageLocate';
 import type {Passage} from './types';
+import type {DocumentImagePaperMeta} from './documentImageMeta';
 import './cnki.css';
 
 const DocumentReader=lazy(()=>import('./DocumentReader').then(m=>({default:m.DocumentReader})));
@@ -149,7 +150,7 @@ function highlightBodyHit(block:Element,hit:BodyHit){
  if(ranges.length)CSS.highlights.set('cirdc-passage',new Highlight(...ranges));
 }
 
-function CnkiReader({base,paperId,onReady,onReference}:{base:string;paperId:string;onReady?:()=>void;onReference:(order:number,source:HTMLElement)=>void}){
+function CnkiReader({base,paperId,paperMeta,onReady,onReference}:{base:string;paperId:string;paperMeta?:DocumentImagePaperMeta;onReady?:()=>void;onReference:(order:number,source:HTMLElement)=>void}){
  const container=useRef<HTMLDivElement>(null);
  const [locate,setLocate]=useState(()=>{
   const params=new URLSearchParams(location.search),q=(params.get('q')||'').trim(),raw=params.get('passage')??params.get('ordinal');
@@ -207,7 +208,7 @@ function CnkiReader({base,paperId,onReady,onReference}:{base:string;paperId:stri
   url.hash='';history.replaceState(history.state,'',url);
  }
  return <div ref={container} id="reader"><Suspense fallback={<p role="status">{t('正在加载正文…')}</p>}>
-  <DocumentReader resource={{href:base+'/document'}} fetcher={documentFetcher} paperNumber={paperId} onReady={onReady} onReference={onReference}
+  <DocumentReader resource={{href:base+'/document'}} fetcher={documentFetcher} paperNumber={paperId} paperMeta={paperMeta} onReady={onReady} onReference={onReference}
    automatic={false} focus={focus} onFocusResult={focused}/>
  </Suspense>
  {locate&&<div className="passage-navigator" role="region" aria-label={t('正文命中')}>
@@ -408,7 +409,7 @@ function CnkiDetail(){
        <p className="abstract"><AbstractText value={paper.abstract_en}/></p>
       </div>
      </section>}
-     {documentReady&&<CnkiReader key={base} base={base} paperId={String(paper.paper_id)} onReady={scrollToReader} onReference={handleReferenceJump}/>}
+     {documentReady&&<CnkiReader key={base} base={base} paperId={String(paper.paper_id)} paperMeta={{source:'cnki',year:paper.degree_year??paper.year,id:String(paper.paper_id),title:paper.title}} onReady={scrollToReader} onReference={handleReferenceJump}/>}
      <PaperReferences key={base+':'+pdfReady} number={String(paper.paper_id)} fetcher={api} basePath={base+'/references'} jump={referenceJump}/>
      <CitedByPanel key={base} base={base}/>
     </section>

@@ -20,6 +20,9 @@ import CrossLinkedVersions from './CrossLinkedVersions';
 import BackToTop from './BackToTop';
 import {AuthorLinks} from './AuthorSearch';
 import {VenueTags} from './VenueTags';
+import {paperVenueTags} from './venueFamilies';
+import {citationText} from './citations';
+import type {DocumentImagePaperMeta} from './documentImageMeta';
 import type {AuthorReference} from './authorLinks';
 import type {ReferenceJump} from './paperReferenceData';
 import type {Passage,ReadingResource} from './types';
@@ -107,6 +110,8 @@ export default function PaperDetail({number,back,initialQuery,onSearch}:{number:
  if(error)return <main id="main" className="workspace detail-page detail-state"><div className="state-card" role="alert"><Icon name="info"/><p className="error">{t(error)}</p><button type="button" onClick={back}><Icon name="back"/>{t('返回检索')}</button></div></main>;
  if(!item||loadedNumber.current!==number)return <main id="main" className="workspace detail-page detail-state"><div className="state-card" role="status"><span className="spinner" aria-hidden="true"/>{t('正在读取论文记录…')}</div></main>;
  const p=item.record;
+ const paperMeta:DocumentImagePaperMeta={source:'ieee',year:p.publicationYear,id:number,title:citationText(p.articleTitle),
+  venue:paperVenueTags({kind:p.articleContentType,venue:String(p.publicationNumber||''),venue_series:item.venue_series,publication:p.publicationTitle})[0]?.label};
  const references:AuthorReference[]=item.author_refs||(p.authors||[]).map((a:any,i:number)=>({source:'ieee',author_id:a.id?String(a.id):null,name:a.preferredName||[a.firstName,a.lastName].filter(Boolean).join(' '),ordinal:i}));
  const keywordGroups=Object.entries(p.keywords||{});
  return <><main id="main" className="workspace detail-page" data-copy-scope style={{'--reader-page-width':layout.pageWidth+'px','--reader-toc-width':layout.tocWidth+'px','--reader-font-scale':layout.fontScale/100,'--publication-column-width':(layout.infoOpen?layout.infoWidth:44)+'px'} as React.CSSProperties}>
@@ -121,7 +126,7 @@ export default function PaperDetail({number,back,initialQuery,onSearch}:{number:
   </header>
   <div className="detail-grid"><section className="detail-main" aria-label={t('论文内容')}>
    <section className="panel abstract-panel"><div className="section-heading references-heading"><h2><button type="button" className="reference-toggle" aria-label={abstractExpanded?t('收起摘要'):t('展开摘要')} aria-controls={abstractContentId} aria-expanded={abstractExpanded} onClick={()=>setAbstractExpanded(value=>!value)}>{t('摘要')}</button></h2></div><div id={abstractContentId} hidden={!abstractExpanded}><p className="abstract" data-copy-content="abstract" data-copy-source-html={typeof p.abstract==='string'?p.abstract.trim():undefined} data-copy-source-mode="literal" data-copy-preserve-lines><AbstractText value={p.abstract} fallback="—"/></p><MetadataMaintenance key={number} number={number} fetcher={api} onReady={()=>{void api('/api/papers/'+number).then(r=>{if(loadedNumber.current===number)setItem(r.paper);});}}/></div></section>
-   <React.Suspense fallback={null}><DocumentReader resource={(item.resources||[]).find((resource:ReadingResource)=>resource.kind==='document')} fetcher={api} onReady={documentReady} paperNumber={number} onReference={requestReference} focus={focus} onFocusResult={setFocusResult}/></React.Suspense>
+   <React.Suspense fallback={null}><DocumentReader resource={(item.resources||[]).find((resource:ReadingResource)=>resource.kind==='document')} fetcher={api} onReady={documentReady} paperNumber={number} paperMeta={paperMeta} onReference={requestReference} focus={focus} onFocusResult={setFocusResult}/></React.Suspense>
    <PaperReferences key={number} number={number} fetcher={api} jump={referenceJump?.paper===number?referenceJump:null}/>
    <CitationPanel key={'citations:'+number} number={number} fetcher={api}/>
    <div className="panel keywords-panel"><div className="section-heading references-heading"><h2><button type="button" className="reference-toggle" aria-label={keywordsExpanded?t('收起关键词'):t('展开关键词')} aria-controls={keywordsContentId} aria-expanded={keywordsExpanded} onClick={()=>setKeywordsExpanded(value=>!value)}>{t('关键词')}</button></h2></div><div id={keywordsContentId} hidden={!keywordsExpanded}>{keywordGroups.map(([name,words])=><div className="keyword-group" key={name}><h3>{keywordGroupLabel(name)}</h3><div className="tags">{(words as string[]).map((word,i)=><a key={i} className="keyword-link" href={'/?'+new URLSearchParams({field:'keywords',q:word})} target="_blank" rel="noopener noreferrer" aria-label={t('在新标签页检索关键词：')+word}>{word}<Icon name="external"/></a>)}</div></div>)}{!keywordGroups.length&&<p className="muted">{'—'}</p>}</div></div>

@@ -1202,3 +1202,35 @@ Object.assign(messages,{
  "已索引的元数据记录数":"Indexed metadata records",
  "覆盖率 {rate}":"Coverage {rate}"
 });
+
+// Document figure viewer.
+Object.assign(messages,{
+ "图片 {n}":"Image {n}",
+ "背景":"Backdrop",
+ "白底":"White",
+ "浅灰":"Gray",
+ "复制图片":"Copy image",
+ "下载图片：{name}":"Download image: {name}",
+ "上一张":"Previous image",
+ "下一张":"Next image",
+ "缩小":"Zoom out",
+ "放大":"Zoom in",
+ "适应屏幕":"Fit to screen",
+ "原始尺寸 1:1":"Actual size 1:1",
+ "顺时针旋转 90°":"Rotate 90° clockwise",
+ "当前缩放 {n}%":"Zoom {n}%",
+ "图片缩放与旋转":"Zoom and rotation",
+ "展开图注":"Expand caption",
+ "收起图注":"Collapse caption",
+ "复制图注":"Copy caption",
+ "已复制图注":"Caption copied",
+ "已复制图片":"Image copied",
+ "正在复制图片…":"Copying image…",
+ "正在下载…":"Downloading…",
+ "已开始下载：{name}":"Download started: {name}",
+ "图片下载失败，请稍后重试。":"The image could not be downloaded. Please try again.",
+ "当前浏览器不支持复制图片，请改用下载。":"This browser cannot copy images. Use Download instead.",
+ "复制图片失败，浏览器可能拒绝了剪贴板访问，请改用下载。":"The image could not be copied; the browser may have blocked clipboard access. Use Download instead.",
+ "复制图注失败，请手动选择文字复制。":"The caption could not be copied. Select the text to copy it manually.",
+ "快捷键：←/→ 切换，+/- 缩放，0 适应屏幕，1 原始尺寸，R 旋转，Esc 关闭":"Shortcuts: ←/→ switch figures, +/- zoom, 0 fit to screen, 1 actual size, R rotate, Esc close"
+});
